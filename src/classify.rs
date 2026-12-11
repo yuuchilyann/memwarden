@@ -84,6 +84,8 @@ pub struct AppUsage {
     pub working_set: u64,
     /// Process instances as `(pid, start time)`.
     pub instances: Vec<(u32, u64)>,
+    /// Per-process details, in the same order as `instances`.
+    pub procs: Vec<ProcDetail>,
     /// Share of total CPU capacity, as in Task Manager. Set by the activity tracker.
     pub cpu_pct: f32,
     pub status: Status,
@@ -93,6 +95,21 @@ pub struct AppUsage {
     pub audio: bool,
     /// Set by the growth tracker when private memory keeps growing.
     pub growth: Option<Growth>,
+}
+
+/// One process of an application, for the expandable process tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcDetail {
+    pub pid: u32,
+    /// Start time in FILETIME ticks.
+    pub created: u64,
+    pub parent_pid: u32,
+    /// Executable name when it differs from the application's (WebView2 helpers).
+    pub exe: Option<String>,
+    pub private: u64,
+    pub working_set: u64,
+    /// Share of total CPU capacity. Set by the activity tracker.
+    pub cpu_pct: f32,
 }
 
 struct Group {
@@ -123,6 +140,7 @@ pub fn group(procs: &[ProcessInfo]) -> (Vec<AppUsage>, usize) {
                 private: 0,
                 working_set: 0,
                 instances: Vec::new(),
+                procs: Vec::new(),
                 cpu_pct: 0.0,
                 status: Status::Active,
                 lowered: false,
@@ -136,6 +154,15 @@ pub fn group(procs: &[ProcessInfo]) -> (Vec<AppUsage>, usize) {
         g.app.private += stats.private;
         g.app.working_set += stats.working_set;
         g.app.instances.push((p.pid, stats.created));
+        g.app.procs.push(ProcDetail {
+            pid: p.pid,
+            created: stats.created,
+            parent_pid: p.parent_pid,
+            exe: (!p.name.eq_ignore_ascii_case(name)).then(|| p.name.clone()),
+            private: stats.private,
+            working_set: stats.working_set,
+            cpu_pct: 0.0,
+        });
         g.web_engine |= stats.chromium_child || via_webview2;
         g.all_services &= p.session == Some(0);
     }
@@ -236,6 +263,11 @@ mod tests {
         assert_eq!(teams.count, 3);
         assert_eq!(teams.private, 300);
         assert_eq!(teams.category, Category::WebApp);
+        let pids: Vec<u32> = teams.procs.iter().map(|d| d.pid).collect();
+        assert_eq!(pids, [10, 11, 12], "WebView2 details follow their owner");
+        assert_eq!(teams.procs[0].exe, None);
+        assert_eq!(teams.procs[1].exe.as_deref(), Some("msedgewebview2.exe"));
+        assert_eq!(teams.procs[2].parent_pid, 11);
     }
 
     #[test]

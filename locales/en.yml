@@ -135,3 +135,8 @@ integration.explain: "Lets the memwarden extension for Chrome / Edge connect to 
 integration.unavailable: "memwarden-host.exe was not found next to memwarden, so browser integration cannot be turned on."
 integration.elsewhere: "Browser integration points to another location; turn it on to use this copy"
 integration.failed: "Could not change browser integration: %{error}"
+
+tree.expand: "Show processes"
+tree.collapse: "Hide processes"
+tree.pid: "PID %{pid}"
+tree.parent: "Parent PID %{pid}"

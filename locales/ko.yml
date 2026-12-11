@@ -135,3 +135,8 @@ integration.explain: "Chrome/Edge용 memwarden 확장 프로그램이 이 프로
 integration.unavailable: "memwarden과 같은 폴더에서 memwarden-host.exe를 찾을 수 없어 브라우저 연동을 켤 수 없습니다."
 integration.elsewhere: "브라우저 연동이 다른 위치를 가리키고 있습니다. 켜면 이 사본을 사용합니다"
 integration.failed: "브라우저 연동을 변경하지 못했습니다: %{error}"
+
+tree.expand: "프로세스 표시"
+tree.collapse: "프로세스 숨기기"
+tree.pid: "PID %{pid}"
+tree.parent: "부모 프로세스 PID %{pid}"

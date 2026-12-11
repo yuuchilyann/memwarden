@@ -228,6 +228,7 @@ mod tests {
             private: 0,
             working_set: 0,
             instances: vec![inst],
+            procs: Vec::new(),
             cpu_pct: 0.0,
             status,
             lowered: false,

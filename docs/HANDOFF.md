@@ -1,6 +1,6 @@
 # memwarden 接手文件
 
-最後更新：2026-11-01 · 版本 0.1.0
+最後更新：2026-12-11 · 版本 0.1.0
 
 開發進度與下一步請見 [PLAN.md](PLAN.md)。
 
@@ -106,17 +106,20 @@ sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
 
 `Collector` 會快取每個程序實例 `(pid, 啟動時間)` 的 Chromium 旗標，命令列只讀一次。
 `Tracker` 以程序實例計算 CPU／I/O 增量；新出現的程序第一次沒有基準值，不算活動。
+`AppUsage.procs` 帶有每個程序的明細（PID、啟動時間、父 PID、記憶體、CPU；WebView2 程序跟著擁有者），
+apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneous_rows`（程式列 30 px、程序列 24 px）。
 `growth::Tracker` 記錄每個程式每分鐘的私有記憶體最低值（保留 6 小時），只在記憶體中，不寫檔。
 
 | 檔案 | 職責 |
 |---|---|
 | `src/main.rs` | 進入點、視窗設定、`rust_i18n::i18n!` 巨集 |
-| `src/app.rs` | 儀表板 UI 與狀態（歷史資料、篩選、語言、各種操作的確認與結果） |
+| `src/app.rs` | 儀表板 UI 與狀態（歷史資料、篩選、語言、程序樹展開狀態、各種操作的確認與結果） |
 | `src/sampler.rs` | 背景取樣執行緒，避免列舉程序時卡住 UI |
 | `src/system.rs` | 系統層級：`GlobalMemoryStatusEx`、`GetPerformanceInfo` |
 | `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序 |
 | `src/classify.rs` | 依執行檔名分組成「應用程式」、WebView2 歸屬到擁有者、分類（系統／安全／虛擬機／服務／瀏覽器／Web 技術／一般） |
-| `src/activity.rs` | 跨取樣追蹤 CPU、I/O、前景，判定使用中／不活躍／閒置 |
+| `src/activity.rs` | 跨取樣追蹤 CPU、I/O、前景，判定使用中／不活躍／閒置；也填入每個程序的 CPU |
+| `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
 | `src/trim.rs` | 修剪長時間閒置程式的工作集，在背景執行緒進行並回報實際移出量（M5） |
 | `src/close.rs` | 關閉建議：判定建議關閉的程式、對其最上層視窗送 `WM_CLOSE`、追蹤結果（M7） |
@@ -197,10 +200,10 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 51 項 + host 10 項），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 59 項 + host 10 項），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
-   純邏輯：`classify.rs` 分類與 WebView2 歸屬、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
+   純邏輯：`classify.rs` 分類與 WebView2 歸屬、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
    `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
    `close.rs`（以 PowerShell 開一個縮小的 WinForms 視窗再送 `WM_CLOSE`，測試期間工作列會短暫出現它），
@@ -214,6 +217,9 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    關閉建議需要 30 分鐘以上；持續成長需要 120 分鐘以上，且要有程式的底線成長 500 MB 以上、最近兩小時仍在上升。
    已經有另一個 memwarden 在執行時，新開的視窗不會顯示（截圖只有 16×16），先關掉原本的再截圖。
    懸停說明（tooltip）無法用這個腳本驗證，需要在實際視窗上用滑鼠確認。
+   要展開程序樹等需要點擊的畫面，可對自己啟動的 memwarden 視窗（依 PID 取 `MainWindowHandle`）`PostMessage`
+   `WM_MOUSEMOVE` + `WM_LBUTTONDOWN/UP`（client 座標）；只移動滑鼠並等 2–3 秒也能讓懸停說明出現在截圖中。
+   文字輸入要送 `WM_KEYDOWN/UP`（winit 由按鍵產生文字），另外送 `WM_CHAR` 會重複輸入。
 3. 音訊偵測可對真實系統執行診斷：`cargo test audio -- --ignored --nocapture`（印出正在播放／錄音的 PID）。
 4. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件

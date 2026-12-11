@@ -135,3 +135,8 @@ integration.explain: "Chrome／Edge 用の memwarden 拡張機能がこのプロ
 integration.unavailable: "memwarden と同じフォルダーに memwarden-host.exe が見つからないため、ブラウザー連携をオンにできません。"
 integration.elsewhere: "ブラウザー連携が別の場所を指しています。オンにするとこのコピーを使います"
 integration.failed: "ブラウザー連携を変更できませんでした：%{error}"
+
+tree.expand: "プロセスを表示"
+tree.collapse: "プロセスを隠す"
+tree.pid: "PID %{pid}"
+tree.parent: "親プロセス PID %{pid}"

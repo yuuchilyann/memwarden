@@ -23,6 +23,7 @@ mod integration;
 mod priority;
 mod pagefile;
 mod process;
+mod proctree;
 mod sampler;
 mod system;
 mod theme;

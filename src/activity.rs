@@ -118,6 +118,10 @@ impl Tracker {
         }
         self.procs = current;
 
+        // Displayed CPU is the latest interval, as a share of all cores like Task Manager.
+        let cpus = self.cpus;
+        let share = |cpu: u64| if secs > 0.0 { (cpu as f64 / 1e7 / secs * 100.0 / cpus) as f32 } else { 0.0 };
+
         let mut seen = HashSet::with_capacity(apps.len());
         for app in apps.iter_mut() {
             let (cpu, io) = app
@@ -125,9 +129,10 @@ impl Tracker {
                 .iter()
                 .filter_map(|(pid, _)| deltas.get(pid))
                 .fold((0u64, 0u64), |acc, d| (acc.0 + d.0, acc.1 + d.1));
-            // Displayed CPU is the latest interval, as a share of all cores like Task Manager.
-            let pct_of_core = if secs > 0.0 { cpu as f64 / 1e7 / secs * 100.0 } else { 0.0 };
-            app.cpu_pct = (pct_of_core / self.cpus) as f32;
+            app.cpu_pct = share(cpu);
+            for d in &mut app.procs {
+                d.cpu_pct = deltas.get(&d.pid).map_or(0.0, |&(cpu, _)| share(cpu));
+            }
 
             let key = app.name.to_lowercase();
             let state = self.apps.entry(key.clone()).or_insert_with(|| AppState::new(now));
@@ -150,7 +155,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classify::Category;
+    use crate::classify::{Category, ProcDetail};
     use crate::process::ProcStats;
 
     fn proc(pid: u32, cpu_time: u64, io_bytes: u64) -> ProcessInfo {
@@ -171,6 +176,7 @@ mod tests {
             private: 0,
             working_set: 0,
             instances: pids.iter().map(|&pid| (pid, 1)).collect(),
+            procs: Vec::new(),
             cpu_pct: 0.0,
             status: Status::Active,
             lowered: false,
@@ -232,6 +238,32 @@ mod tests {
         let mut apps = [app(&[1, 2])];
         t.update(&[proc(1, 0, 0), proc(2, 50_000_000, 0)], &mut apps, None, &HashSet::new(), later);
         assert!(matches!(apps[0].status, Status::Idle(_)));
+    }
+
+    #[test]
+    fn cpu_is_split_per_process() {
+        let mut t = Tracker::new();
+        t.cpus = 2.0;
+        let start = Instant::now();
+        let mut apps = [app(&[1, 2])];
+        apps[0].procs = [1, 2]
+            .map(|pid| ProcDetail {
+                pid,
+                created: 1,
+                parent_pid: 0,
+                exe: None,
+                private: 0,
+                working_set: 0,
+                cpu_pct: 0.0,
+            })
+            .to_vec();
+        t.update(&[proc(1, 0, 0), proc(2, 0, 0)], &mut apps, None, &HashSet::new(), start);
+        // 1 s of CPU over 2 s on two cores is 25% of the machine.
+        let later = start + Duration::from_secs(2);
+        t.update(&[proc(1, 10_000_000, 0), proc(2, 0, 0)], &mut apps, None, &HashSet::new(), later);
+        assert!((apps[0].cpu_pct - 25.0).abs() < 0.01);
+        assert!((apps[0].procs[0].cpu_pct - 25.0).abs() < 0.01);
+        assert_eq!(apps[0].procs[1].cpu_pct, 0.0);
     }
 
     #[test]

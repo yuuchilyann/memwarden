@@ -1,6 +1,6 @@
 //! Dashboard UI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use rust_i18n::t;
 
 use crate::activity::Status;
 use crate::bridge::{Bridge, BrowserTabs, Discard};
-use crate::classify::{AppUsage, Category};
+use crate::classify::{AppUsage, Category, ProcDetail};
 use crate::close::{self, Closing, Outcome, Refusal};
 use crate::growth::{self, Growth};
 use crate::history::{History, Range};
@@ -21,6 +21,7 @@ use crate::integration::{self, Integration};
 use crate::pagefile;
 use crate::priority::Governor;
 use crate::process::Instance;
+use crate::proctree;
 use crate::trim;
 use crate::sampler::{self, Snapshot};
 use crate::theme::{
@@ -52,6 +53,50 @@ pub struct App {
     bridge: Option<Bridge>,
     browser_switch: BrowserSwitch,
     controls: Controls,
+    tree: TreeState,
+}
+
+/// Which application rows show their process tree, kept across samples.
+#[derive(Default)]
+struct TreeState {
+    /// Expanded applications, by lower-case name.
+    expanded: HashSet<String>,
+    /// Processes whose children are hidden. All others start expanded.
+    collapsed: HashSet<Instance>,
+}
+
+impl TreeState {
+    fn toggle(&mut self, toggle: Toggle) {
+        fn flip<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, key: T) {
+            if !set.remove(&key) {
+                set.insert(key);
+            }
+        }
+        match toggle {
+            Toggle::App(key) => flip(&mut self.expanded, key),
+            Toggle::Proc(inst) => flip(&mut self.collapsed, inst),
+        }
+    }
+
+    /// Forgets applications and processes that are gone.
+    fn retain(&mut self, apps: &[AppUsage]) {
+        let names: HashSet<String> = apps.iter().map(|a| a.name.to_lowercase()).collect();
+        self.expanded.retain(|name| names.contains(name));
+        let alive: HashSet<Instance> = apps.iter().flat_map(|a| a.instances.iter().copied()).collect();
+        self.collapsed.retain(|inst| alive.contains(inst));
+    }
+}
+
+enum Toggle {
+    App(String),
+    Proc(Instance),
+}
+
+/// One line of the applications table: an application, or one of its
+/// processes when the application is expanded.
+enum TableLine<'a> {
+    App(&'a AppUsage),
+    Proc(&'a ProcDetail, proctree::Row),
 }
 
 /// The "browser integration" switch in the header.
@@ -186,6 +231,7 @@ impl App {
                 BrowserSwitch { state: integration.state(), integration, error: None }
             },
             controls: Controls::default(),
+            tree: TreeState::default(),
         }
     }
 
@@ -197,6 +243,9 @@ impl App {
             let t = snap.taken.duration_since(self.started).as_secs_f64();
             self.history.push(t, snap.sys.phys_pct(), snap.sys.commit_pct());
             self.latest = Some(snap);
+        }
+        if new && let Some(snap) = &self.latest {
+            self.tree.retain(&snap.apps);
         }
         new
     }
@@ -333,7 +382,7 @@ impl eframe::App for App {
         if let (Some(run), Some(snap)) = (self.controls.last_discard.as_mut(), self.latest.as_ref()) {
             measure_discard(run, &browsers, snap);
         }
-        let Self { latest, history, range, filter, started, lang, controls, browser_switch, .. } = self;
+        let Self { latest, history, range, filter, started, lang, controls, browser_switch, tree, .. } = self;
 
         let picked = egui::Panel::top("header")
             .frame(Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(20, 14)))
@@ -368,7 +417,7 @@ impl eframe::App for App {
                         });
                 });
                 let tabs = (browsers.as_slice(), incompatible);
-                actions = apps_card(ui, snap, filter, controls, (lowered, failed), tabs);
+                actions = apps_card(ui, snap, filter, controls, tree, (lowered, failed), tabs);
             });
         if !actions.is_empty() {
             self.apply(actions);
@@ -714,6 +763,7 @@ fn apps_card(
     snap: &Snapshot,
     filter: &mut Filter,
     controls: &mut Controls,
+    tree: &mut TreeState,
     priority: (usize, usize),
     tabs: (&[BrowserTabs], bool),
 ) -> Vec<Action> {
@@ -878,8 +928,18 @@ fn apps_card(
         tabs_rows(ui, snap, tabs, controls);
         close_row(ui, controls);
 
+        // The filter matches applications; an expanded one brings all its processes.
         let needle = filter.text.to_lowercase();
-        let rows: Vec<&AppUsage> = snap.apps.iter().filter(|a| filter.matches(a, &needle)).collect();
+        let mut lines = Vec::new();
+        for a in snap.apps.iter().filter(|a| filter.matches(a, &needle)) {
+            lines.push(TableLine::App(a));
+            if tree.expanded.contains(&a.name.to_lowercase()) {
+                let shape = proctree::build(&a.procs);
+                let rows = proctree::rows(&a.procs, &shape, &tree.collapsed);
+                lines.extend(rows.into_iter().map(|r| TableLine::Proc(&a.procs[r.proc], r)));
+            }
+        }
+        let mut toggle = None;
         let total = snap.sys.phys_total as f64;
         // Bars are scaled to the largest application so small differences stay visible.
         let max = snap.apps.first().map_or(1, |a| a.private.max(1)) as f64;
@@ -930,9 +990,21 @@ fn apps_card(
                 });
             })
             .body(|body| {
-                body.rows(30.0, rows.len(), |mut row| {
-                    let a = rows[row.index()];
+                let heights = lines.iter().map(|l| if matches!(l, TableLine::App(_)) { APP_ROW } else { PROC_ROW });
+                body.heterogeneous_rows(heights, |mut row| {
+                    let a = match &lines[row.index()] {
+                        TableLine::App(a) => *a,
+                        TableLine::Proc(d, r) => {
+                            proc_row(&mut row, d, r, total, max, &mut toggle);
+                            return;
+                        }
+                    };
                     row.col(|ui| {
+                        let key = a.name.to_lowercase();
+                        let open = tree.expanded.contains(&key);
+                        if expander(ui, open, egui::Id::unique(("app-tree", &key))).clicked() {
+                            toggle = Some(Toggle::App(key));
+                        }
                         ui.label(&a.name);
                     });
                     row.col(|ui| {
@@ -992,8 +1064,93 @@ fn apps_card(
                     });
                 });
             });
+        if let Some(toggle) = toggle {
+            tree.toggle(toggle);
+        }
     });
     actions
+}
+
+const APP_ROW: f32 = 30.0;
+const PROC_ROW: f32 = 24.0;
+/// Width of the expand arrow; process rows draw their tree lines from its centre.
+const ARROW: f32 = 14.0;
+/// Horizontal step per tree level.
+const INDENT: f32 = 16.0;
+
+/// Expand/collapse arrow with a tooltip.
+fn expander(ui: &mut Ui, open: bool, id: egui::Id) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(ARROW, ARROW), Sense::hover());
+    expander_at(ui, rect, open, id)
+}
+
+fn expander_at(ui: &mut Ui, rect: egui::Rect, open: bool, id: egui::Id) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &response);
+    response.on_hover_text(if open { t!("tree.collapse") } else { t!("tree.expand") })
+}
+
+/// One process below an expanded application: tree lines, PID and figures in
+/// muted text. Actions stay on the application row.
+fn proc_row(
+    row: &mut egui_extras::TableRow<'_, '_>,
+    d: &ProcDetail,
+    r: &proctree::Row,
+    total: f64,
+    max: f64,
+    toggle: &mut Option<Toggle>,
+) {
+    let small = |text: String| RichText::new(text).size(12.0).color(MUTED);
+    let right = |ui: &mut Ui, text: RichText| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(text));
+    };
+    row.col(|ui| {
+        let depth = r.guides.len();
+        let cell = ui.max_rect();
+        let (rect, _) = ui.allocate_exact_size(vec2((depth + 1) as f32 * INDENT + ARROW, cell.height()), Sense::hover());
+        // Level k runs under the arrow of the ancestor at depth k - 1; level 0
+        // under the application's arrow.
+        let x = |level: usize| rect.left() + ARROW / 2.0 + level as f32 * INDENT;
+        // Rows are separated by item spacing; reach into it so the lines join.
+        let gap = ui.spacing().item_spacing.y / 2.0;
+        let (top, mid, bottom) = (cell.top() - gap, rect.center().y, cell.bottom() + gap);
+        let stroke = Stroke::new(1.0, MUTED.gamma_multiply(0.5));
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().expand2(vec2(0.0, gap)));
+        for (level, &continues) in r.guides.iter().enumerate() {
+            if continues {
+                painter.vline(x(level), top..=bottom, stroke);
+            }
+        }
+        let own = x(depth);
+        painter.vline(own, top..=if r.last { mid } else { bottom }, stroke);
+        let arrow_centre = x(depth + 1);
+        let end = if r.has_children { arrow_centre - ARROW / 2.0 + 2.0 } else { arrow_centre + 2.0 };
+        painter.hline(own..=end, mid, stroke);
+        if r.has_children {
+            let icon = egui::Rect::from_center_size(egui::pos2(arrow_centre, mid), vec2(ARROW, ARROW));
+            let id = egui::Id::unique(("proc-tree", d.pid, d.created));
+            if expander_at(ui, icon, r.open, id).clicked() {
+                *toggle = Some(Toggle::Proc((d.pid, d.created)));
+            }
+        }
+        ui.label(small(t!("tree.pid", pid = d.pid).into_owned()))
+            .on_hover_text(t!("tree.parent", pid = d.parent_pid));
+        if let Some(exe) = &d.exe {
+            ui.label(small(exe.clone()));
+        }
+    });
+    row.col(|_| {});
+    row.col(|_| {});
+    row.col(|ui| right(ui, small(format!("{:.1}%", d.cpu_pct))));
+    row.col(|ui| right(ui, small(fmt_bytes(d.private))));
+    row.col(|ui| right(ui, small(fmt_bytes(d.working_set))));
+    row.col(|_| {});
+    row.col(|_| {});
+    row.col(|ui| {
+        let share = d.private as f64 / total;
+        ui.label(small(format!("{:>4.1}%", share * 100.0)));
+        meter(ui, d.private as f64 / max, SLATE.gamma_multiply(0.6));
+    });
 }
 
 /// One line per browser connected through the extension: tab counts, the

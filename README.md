@@ -25,6 +25,22 @@ call it "freed". memwarden separates the two numbers that matter:
   minute's peak over 1 or 6 hours), and per-application memory grouped by
   executable (multi-process apps such as Chrome or Electron show as
   one line; WebView2 helpers are counted under the app that hosts them).
+- **Process tree**: expand an app to see each of its processes (PID, CPU,
+  private memory, working set) nested by parent and child.
+- **Memory composition bar**: one bar for all of RAM, split into the largest
+  apps (their private working sets), kernel, shared and other, modified,
+  standby cache and free, plus hardware-reserved memory. The order of the
+  segments says nothing about where they sit in RAM.
+- **Virtual machines and WSL 2**: `vmmem`, `vmwp.exe` and related processes
+  are shown even without administrator rights, read from the system process
+  list. memwarden sees a VM's total memory, not what runs inside it.
+- **Physical page map** (administrator only): on request, reads what every
+  4 KB page of RAM is used for and which app owns it, and draws a 64×64 grid
+  by usage or for one app. It shows how pages of every app are interleaved
+  across RAM, which is normal: Windows does not need, and memwarden does not
+  offer, any "memory defragmentation". The scan takes a few seconds, uses
+  undocumented read-only Windows queries, and its result is never saved.
+  Memory of a running Hyper-V VM is counted as kernel there.
 - **Idle detection**: apps unused for 5 minutes, classified as browsers,
   web-based apps, services, VMs, system or security software. Apps playing or
   recording audio always count as in use.
@@ -54,8 +70,11 @@ call it "freed". memwarden separates the two numbers that matter:
    `memwarden-host.exe` in the same folder as `memwarden.exe`.
 2. Run `memwarden.exe`. The executable is not code-signed yet, so Windows
    SmartScreen may warn on first start ("More info" → "Run anyway").
-   Run it as administrator to read every process; otherwise protected
-   processes (such as antivirus) are counted as unreadable.
+   Run it as administrator to read every process and to scan the physical
+   page map; otherwise protected processes (such as antivirus) are counted as
+   unreadable. **Restart as administrator…** in the app does this for you
+   after a confirmation and the Windows UAC prompt; the history chart and
+   growth tracking start over, since they are kept in memory only.
 
 Requires Windows 10 or later. Nothing is installed: delete the folder to remove
 it (turn off browser integration first, see below).
@@ -116,6 +135,11 @@ made in the language picker is remembered.
   extension talks to memwarden only through a local named pipe restricted to
   the current user.
 - Process command lines are never displayed, logged or stored.
+- The history chart, growth tracking and page map results stay in memory and
+  are gone when memwarden exits.
+- The page map scan enables one privilege (SeProfileSingleProcessPrivilege)
+  on memwarden's own token while it runs, and only reads. Restarting as
+  administrator starts memwarden itself and nothing else.
 - memwarden writes only:
   - UI settings (language, window layout) under `%APPDATA%\memwarden`;
   - while priorities are lowered, a recovery file of numbers only (PID, start

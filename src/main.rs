@@ -16,6 +16,7 @@ mod audio;
 mod bridge;
 mod classify;
 mod close;
+mod composition;
 mod growth;
 mod history;
 mod i18n;

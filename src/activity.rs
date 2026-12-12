@@ -165,6 +165,7 @@ mod tests {
             name: "app.exe".into(),
             session: Some(1),
             stats: Some(ProcStats { private: 0, working_set: 0, created: 1, cpu_time, io_bytes, chromium_child: false, listed: false }),
+            private_ws: None,
         }
     }
 

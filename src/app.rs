@@ -14,6 +14,7 @@ use crate::activity::Status;
 use crate::bridge::{Bridge, BrowserTabs, Discard};
 use crate::classify::{self, AppUsage, Category, ProcDetail};
 use crate::close::{self, Closing, Outcome, Refusal};
+use crate::composition::{Composition, Part};
 use crate::growth::{self, Growth};
 use crate::history::{History, Range};
 use crate::i18n::Lang;
@@ -29,6 +30,8 @@ use crate::theme::{
 };
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+/// Height of the history and usage ranking row.
+const HISTORY_HEIGHT: f32 = 250.0;
 const TOP_N: usize = 6;
 const PALETTE: [Color32; 4] = [BLUE, VIOLET, GREEN, AMBER];
 /// Wait after the extension reports a discard before measuring the browser
@@ -410,10 +413,11 @@ impl eframe::App for App {
                     return;
                 };
                 kpi_row(ui, snap);
+                composition_card(ui, &snap.composition);
                 if snap.sys.commit_pct() >= CRITICAL_PCT {
                     commit_alert(ui, snap);
                 }
-                ui.allocate_ui(vec2(ui.available_width(), 280.0), |ui| {
+                ui.allocate_ui(vec2(ui.available_width(), HISTORY_HEIGHT), |ui| {
                     StripBuilder::new(ui)
                         .size(Size::relative(0.62))
                         .size(Size::remainder())
@@ -649,6 +653,184 @@ fn commit_alert(ui: &mut Ui, snap: &Snapshot) {
                 let _ = pagefile::open_settings();
             }
         });
+}
+
+// System parts of the composition bar. Programs use their category colors,
+// as in the applications table.
+const OTHER_PROGRAMS_COLOR: Color32 = Color32::from_rgb(0x5b, 0x64, 0x73);
+const KERNEL_COLOR: Color32 = Color32::from_rgb(0xf4, 0x72, 0xb6);
+const SHARED_COLOR: Color32 = Color32::from_rgb(0x47, 0x55, 0x69);
+const STANDBY_COLOR: Color32 = Color32::from_rgb(0x2b, 0x4a, 0x6f);
+
+/// `alt` dims a program that follows another of the same category, so the
+/// two stay apart.
+fn part_color(part: &Part, alt: bool) -> Color32 {
+    match part {
+        Part::Program { category, .. } if alt => category_color(*category).gamma_multiply(0.62),
+        Part::Program { category, .. } => category_color(*category),
+        Part::OtherPrograms { .. } => OTHER_PROGRAMS_COLOR,
+        Part::Kernel => KERNEL_COLOR,
+        Part::Shared => SHARED_COLOR,
+        Part::Modified => ORANGE,
+        Part::Standby => STANDBY_COLOR,
+        Part::Free | Part::Available => TRACK,
+    }
+}
+
+fn part_label(part: &Part) -> String {
+    match part {
+        Part::Program { name, .. } => name.clone(),
+        Part::OtherPrograms { programs } => t!("composition.other_programs", count = programs).into_owned(),
+        Part::Kernel => t!("composition.kernel").into_owned(),
+        Part::Shared => t!("composition.shared").into_owned(),
+        Part::Modified => t!("composition.modified").into_owned(),
+        Part::Standby => t!("composition.standby").into_owned(),
+        Part::Free => t!("composition.free").into_owned(),
+        Part::Available => t!("composition.available").into_owned(),
+    }
+}
+
+fn part_help(part: &Part) -> String {
+    match part {
+        Part::Program { count, .. } => t!("composition.program_help", count = count),
+        Part::OtherPrograms { .. } => t!("composition.other_programs_help"),
+        Part::Kernel => t!("composition.kernel_help"),
+        Part::Shared => t!("composition.shared_help"),
+        Part::Modified => t!("composition.modified_help"),
+        Part::Standby => t!("composition.standby_help"),
+        Part::Free => t!("composition.free_help"),
+        Part::Available => t!("composition.available_help"),
+    }
+    .into_owned()
+}
+
+/// Dark text on light segments, light text on dark ones.
+fn text_on(fill: Color32) -> Color32 {
+    let [r, g, b, _] = fill.to_array();
+    let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+    if luma > 130 { theme::BG } else { theme::TEXT }
+}
+
+/// Small colored square for the legend; programs get a striped one, since
+/// their segments have several colors.
+fn swatch(ui: &mut Ui, colors: &[Color32]) {
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    let w = rect.width() / colors.len() as f32;
+    for (i, &c) in colors.iter().enumerate() {
+        let x = rect.left() + w * i as f32;
+        let r = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w, rect.bottom()));
+        ui.painter().rect_filled(r, CornerRadius::ZERO, c);
+    }
+}
+
+/// Full-width stacked bar of what physical memory holds, with a legend.
+/// A row of its own rather than part of the physical memory card: that card
+/// is a quarter of the width, too narrow for a dozen labeled segments.
+fn composition_card(ui: &mut Ui, c: &Composition) {
+    let pct = |bytes: u64| format!("{:.1}", bytes as f64 * 100.0 / c.total.max(1) as f64);
+    card(ui, false, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            card_title(ui, &t!("composition.title"));
+            let mut help = t!("composition.help").into_owned();
+            if c.scaled {
+                help = format!("{help}\n\n{}", t!("composition.scaled"));
+            }
+            ui.add(egui::Label::new(RichText::new("ⓘ").size(12.0).color(MUTED)).selectable(false))
+                .on_hover_cursor(egui::CursorIcon::Help)
+                .on_hover_text(help);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(reserved) = c.reserved.filter(|&r| r > 0) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(t!("composition.reserved", size = fmt_bytes(reserved))).size(12.0).color(MUTED),
+                        )
+                        .selectable(false),
+                    )
+                    .on_hover_text(t!("composition.reserved_help"));
+                    ui.label(RichText::new("·").size(12.0).color(MUTED));
+                }
+                ui.label(RichText::new(t!("composition.total", size = fmt_bytes(c.total))).size(12.0).color(MUTED));
+            });
+        });
+
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        let painter = ui.painter_at(bar);
+        let font = egui::FontId::proportional(11.5);
+        let mut before = 0u64;
+        let mut last_category = None;
+        let last = c.segments.len().saturating_sub(1);
+        for (i, s) in c.segments.iter().enumerate() {
+            // Edges from running totals, so rounding never leaves gaps.
+            let x = |bytes: u64| bar.left() + bar.width() * (bytes as f64 / c.total.max(1) as f64) as f32;
+            let rect = egui::Rect::from_min_max(egui::pos2(x(before), bar.top()), egui::pos2(x(before + s.bytes), bar.bottom()));
+            before += s.bytes;
+            let category = match &s.part {
+                Part::Program { category, .. } => Some(*category),
+                _ => None,
+            };
+            let alt = category.is_some() && category == last_category;
+            last_category = if alt { None } else { category };
+            let fill = part_color(&s.part, alt);
+            let radius = CornerRadius {
+                nw: if i == 0 { 4 } else { 0 },
+                sw: if i == 0 { 4 } else { 0 },
+                ne: if i == last { 4 } else { 0 },
+                se: if i == last { 4 } else { 0 },
+            };
+            painter.rect_filled(rect, radius, fill);
+            // A thin line between segments.
+            if i > 0 {
+                painter.vline(rect.left(), bar.y_range(), Stroke::new(1.0, CARD));
+            }
+            let label = part_label(&s.part);
+            let galley = painter.layout_no_wrap(label.clone(), font.clone(), text_on(fill));
+            if galley.size().x + 8.0 <= rect.width() {
+                let pos = rect.center() - galley.size() / 2.0;
+                painter.galley(pos, galley, text_on(fill));
+            }
+            let tip = format!("{label}\n{} · {}%\n{}", fmt_bytes(s.bytes), pct(s.bytes), part_help(&s.part));
+            ui.interact(rect, ui.scope_id().with(("composition", i)), Sense::hover()).on_hover_text(tip);
+        }
+
+        // Legend: the three parts of "in use", then the page lists.
+        let programs: u64 = c
+            .segments
+            .iter()
+            .filter(|s| matches!(s.part, Part::Program { .. } | Part::OtherPrograms { .. }))
+            .map(|s| s.bytes)
+            .sum();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let small = |text: String| RichText::new(text).size(12.0).color(MUTED);
+            let item = |ui: &mut Ui, colors: &[Color32], label: String, bytes: u64| {
+                swatch(ui, colors);
+                ui.label(small(format!("{label} {}", fmt_bytes(bytes))));
+                ui.add_space(8.0);
+            };
+            ui.label(small(t!("composition.in_use", size = fmt_bytes(c.in_use)).into_owned()));
+            ui.add_space(4.0);
+            item(ui, &[BLUE, CYAN, AMBER], t!("composition.programs").into_owned(), programs);
+            for part in [Part::Kernel, Part::Shared] {
+                item(ui, &[part_color(&part, false)], part_label(&part), sum_part(c, &part));
+            }
+            ui.label(small("|".into()));
+            ui.add_space(4.0);
+            let lists: &[Part] = if c.segments.iter().any(|s| s.part == Part::Available) {
+                &[Part::Modified, Part::Available]
+            } else {
+                &[Part::Modified, Part::Standby, Part::Free]
+            };
+            for part in lists {
+                item(ui, &[part_color(part, false)], part_label(part), sum_part(c, part));
+            }
+        });
+    });
+}
+
+fn sum_part(c: &Composition, part: &Part) -> u64 {
+    c.segments.iter().filter(|s| &s.part == part).map(|s| s.bytes).sum()
 }
 
 fn history_card(ui: &mut Ui, history: &History, range: &mut Range, now: f64) {

@@ -1,6 +1,6 @@
 # memwarden 接手文件
 
-最後更新：2026-12-11 · 版本 0.1.0
+最後更新：2026-12-12 · 版本 0.1.0
 
 開發進度與下一步請見 [PLAN.md](PLAN.md)。
 
@@ -93,11 +93,14 @@ $env:MEMWARDEN_LANG = "ja"; cargo run   # 強制指定語言（zh-TW / en / ja /
 sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
   system::query()                ─┐              App::ui()
   Collector::list()  → procs      │                drain_samples() → history
-  classify::group(procs) → apps   ├ Snapshot ─mpsc─▶ header / kpi_row / history_card
+  classify::group(procs) → apps   ├ Snapshot ─mpsc─▶ header / kpi_row / composition_card / history_card
   Tracker::update(procs, apps,    │                top_card / apps_card（篩選、類別、狀態）
                   foreground)     │              update_close()：每次新取樣後
   growth::Tracker::update(apps)   │
-  pagefile::query()              ─┘                close::blocker / Closing::poll（在 UI 執行緒）
+  pagefile::query()               │                close::blocker / Closing::poll（在 UI 執行緒）
+  PageCounters::read()            │
+  composition::compose(          ─┘
+    classify::residents(procs), …)
 ```
 
 ```
@@ -110,15 +113,20 @@ sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
 `AppUsage.procs` 帶有每個程序的明細（PID、啟動時間、父 PID、記憶體、CPU；WebView2 程序跟著擁有者），
 apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneous_rows`（程式列 30 px、程序列 24 px）。
 `growth::Tracker` 記錄每個程式每分鐘的私有記憶體最低值（保留 6 小時），只在記憶體中，不寫檔。
+`Collector::list` 每次取樣讀一次系統程序清單（`NtQuerySystemInformation(SystemProcessInformation)`），
+同一份資料同時提供每個程序（含打不開的）的私有工作集與虛擬機程序的補值。
+記憶體組成長條（`composition.rs`）在 sampler 執行緒算好放進 `Snapshot`：
+`classify::residents` 依 `group` 的規則把私有工作集歸成程式，`compose` 再加上系統各段，各段總和等於 `phys_total`。
 
 | 檔案 | 職責 |
 |---|---|
 | `src/main.rs` | 進入點、視窗設定、`rust_i18n::i18n!` 巨集 |
 | `src/app.rs` | 儀表板 UI 與狀態（歷史資料、篩選、語言、程序樹展開狀態、各種操作的確認與結果） |
 | `src/sampler.rs` | 背景取樣執行緒，避免列舉程序時卡住 UI |
-| `src/system.rs` | 系統層級：`GlobalMemoryStatusEx`、`GetPerformanceInfo` |
-| `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序；虛擬機程序打不開時改用 `NtQuerySystemInformation(SystemProcessInformation)` 的系統程序清單（`parse_process_list` 為純邏輯，`ProcStats::listed` 標示來源） |
-| `src/classify.rs` | 依執行檔名分組成「應用程式」、WebView2 歸屬到擁有者、分類（系統／安全／虛擬機／服務／瀏覽器／Web 技術／一般）；`is_virtual_machine` 決定哪些打不開的程序可從系統程序清單補數字 |
+| `src/system.rs` | 系統層級：`GlobalMemoryStatusEx`、`GetPerformanceInfo`、安裝的 RAM（`GetPhysicallyInstalledSystemMemory`）；`PageCounters` 以 PDH 讀已修改／待命／可用分頁清單與常駐分頁集區（英文計數器路徑，一般權限可讀，查詢在 sampler 執行緒開一次） |
+| `src/composition.rs` | 記憶體組成長條的分段計算（純邏輯）：前 8 個程式的私有工作集、其他程式、核心、共用與其他（餘數）、已修改、待命、可用；硬體保留 |
+| `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序；每次取樣讀一次 `NtQuerySystemInformation(SystemProcessInformation)` 的系統程序清單：所有程序的私有工作集（`ProcessInfo::private_ws`），以及打不開的虛擬機程序的數字（`parse_process_list` 為純邏輯，`ProcStats::listed` 標示來源） |
+| `src/classify.rs` | 依執行檔名分組成「應用程式」、WebView2 歸屬到擁有者、分類（系統／安全／虛擬機／服務／瀏覽器／Web 技術／一般）；`is_virtual_machine` 決定哪些打不開的程序可從系統程序清單補數字；`residents` 以相同規則把所有程序（含打不開的）的私有工作集歸成程式，只給組成長條用 |
 | `src/activity.rs` | 跨取樣追蹤 CPU、I/O、前景，判定使用中／不活躍／閒置；也填入每個程序的 CPU |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
@@ -157,7 +165,9 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
 
 - **寫入界線**：會改變其他程序的操作只能放在 `priority.rs`（優先權）與 `trim.rs`（修剪），只能由使用者觸發，
   且不得留下無法還原的狀態。開啟程序一律經 `process::open_instance`（檢查 PID + 啟動時間）。其他模組開啟程序只能用 `PROCESS_QUERY_LIMITED_INFORMATION`。
-  `process.rs` 的 `NtQuerySystemInformation(SystemProcessInformation)` 是唯讀查詢，不開啟程序，只用來補虛擬機程序的數字。
+  `process.rs` 的 `NtQuerySystemInformation(SystemProcessInformation)` 是唯讀查詢，不開啟程序，用來補虛擬機程序的數字，
+  並讀取所有程序的私有工作集給組成長條。打不開的程序只貢獻這個數字，不會出現在應用程式表格，也不會有操作按鈕。
+  `system.rs` 的 PDH 查詢只讀 `\Memory\*` 計數器。
   `App::apply` 套用降低優先權、修剪、關閉前會再檢查程式的類別（關閉只限一般應用程式與 Web 技術應用），`Governor::lower` 也拒絕非閒置候選的類別，
   所以系統、安全、虛擬機、服務類別的程序不會被開啟。
   `Governor` 由 UI 與取樣執行緒共用（`Arc<Mutex<_>>`）；UI 的操作先收集成 `Action`，畫面繪製完再套用。
@@ -204,10 +214,11 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 64 項 + host 10 項），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 72 項 + host 10 項），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
-   純邏輯：`classify.rs` 分類與 WebView2 歸屬、`process.rs` 系統程序清單解析與虛擬機程序補值、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
+   純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
+   `composition.rs` 前 N 名加「其他」、負餘數夾成 0、總和等於總量、無計數器時的合併段、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
    `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
    `close.rs`（以 PowerShell 開一個縮小的 WinForms 視窗再送 `WM_CLOSE`，測試期間工作列會短暫出現它），
@@ -227,7 +238,13 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 3. 音訊偵測可對真實系統執行診斷：`cargo test audio -- --ignored --nocapture`（印出正在播放／錄音的 PID）。
    虛擬機程序：`cargo test vm_processes -- --ignored --nocapture`（以目前權限印出虛擬機類別各程序的私有記憶體、工作集、
    是否取自系統程序清單，以及「無法讀取」的數量），可和 `Get-Process vmmem*,vmwp,vmcompute,vmms,wslservice` 對照。
-   `process.rs` 的 `real_list_matches_get_process_times` 以本程序檢查系統程序清單的啟動時間位置（Windows 改版時先看它）。
+   `process.rs` 的 `real_list_matches_get_process_times` 以本程序檢查系統程序清單的啟動時間位置，
+   `real_list_private_working_set_matches_memory_counters` 以 `PROCESS_MEMORY_COUNTERS_EX2` 檢查私有工作集的位置（Windows 改版時先看它們）。
+   記憶體組成：`cargo test composition_on -- --ignored --nocapture` 印出本機各段數字、每一步的耗時與開啟 PDH 前後的自身私有記憶體；
+   `system.rs` 的 `page_lists_fit_in_physical_memory` 實際讀一次計數器。
+   組成長條的懸停說明可用第 2 點的 `PostMessage` 作法擷圖，但 memwarden 要由 Claude 的 PowerShell 工具啟動、視窗在前景
+   （標題列是藍色）時才會出現；從 Bash 轉呼叫 `powershell` 啟動時視窗不在前景，懸停說明不顯示。
+   PowerShell 函式不要取名 `LP`（是 `Out-Printer` 的別名）。
 4. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件
    （`i18n`、`tabs`、`storage`、`runtime`），用本機 HTTP 伺服器開啟 `popup.html` 檢查。
@@ -262,6 +279,22 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
   版面自 Vista 起未變，`Get-Process` 也讀同一份資料；若 Windows 改版造成錯位，`real_list_matches_get_process_times` 會失敗。
   同名的多個 `vmmem` 程序合併成一列（展開可看各 PID）；Microsoft 文件只說明啟動虛擬機或容器時會建立 vmmem 程序，
   沒有說明是否每台各一個。`wslhost.exe`、`wslrelay.exe` 等在使用者工作階段執行的 WSL 輔助程序不在虛擬機清單，仍歸為一般應用程式。
+- 記憶體組成長條（`composition.rs`）：
+  - 各段順序是大小，不是位址。Windows 以 4 KB 分頁配置，程式的分頁散布在整個 RAM；ⓘ 說明裡有寫，但仍可能被誤解成「記憶體地圖」。
+  - 程式的段是私有工作集（`SYSTEM_PROCESS_INFORMATION.WorkingSetPrivateSize`，`Reserved1` 開頭 8 位元組，Windows 7 起有）。
+    多程式共用的分頁（DLL、對應檔案）不歸任何程式，落在「共用與其他」。「Memory Compression」的私有工作集就是壓縮存放區，以程式的段顯示。
+  - 「使用中」= `phys_total` − 可用 − 已修改（與工作管理員相同）。可用來自 `GlobalMemoryStatusEx`（和實體記憶體卡片一致），
+    只用 PDH 的「可用（含歸零）」把它拆成待命與可用，所以待命 = 可用 − 空閒，和 PDH 三個 Standby 計數器的合計可能差幾 MB。
+  - 核心 = 非分頁集區（`GetPerformanceInfo`）+ PDH `Pool Paged Resident Bytes`。核心集區卡片的「分頁」是分頁集區總量（含已換出），所以比長條大。
+    系統程式碼與驅動程式的常駐分頁（`System Code/Driver Resident Bytes`）、系統快取工作集、分頁表等不另外估算，都在「共用與其他」。
+  - 「共用與其他」是餘數：使用中 − 各程式私有工作集 − 核心。理論上不會是負的，但程序清單、`GlobalMemoryStatusEx`、PDH 是先後讀取，
+    記憶體快速變化時可能算出負值。此時餘數夾成 0，程式與核心各段按比例縮小到剛好等於「使用中」，ⓘ 說明會加一段文字註明，
+    讓總和仍等於 `phys_total`。快照之間新啟動或結束的程序也會讓餘數多或少一點。
+  - PDH 計數器讀不到時（例如效能計數器被停用），待命與可用合成一段，已修改算在使用中，核心只有非分頁集區。
+  - 開啟 PDH 查詢讓自身私有記憶體多約 6 MB（`composition_on_this_machine` 量測），自身占用目標 160 MB 要把它算進去。
+  - 硬體保留 = `GetPhysicallyInstalledSystemMemory` − `phys_total`；部分虛擬機或韌體不回報安裝量，此時不顯示。
+  - 工作管理員只能以一般權限對照 PDH 計數器（工作管理員讀同一份資料）；本機的工作管理員以系統管理員身分執行，
+    `PrintWindow` 擷到的是白畫面，無法自動擷圖並排比對。
 - 有程式透過 UI Automation 讀取 memwarden 的介面時（eframe 的 `accesskit`；例如輔助工具、會讀取其他視窗的 AI
   或翻譯工具），memwarden 的私有記憶體會隨讀取次數增加（實測每 2 秒讀一次約 +3 MB／分），對方結束或釋放後歸還。
   量測自身占用時要確認沒有這類程式（`Get-Process -Id <pid> -Module` 出現 `uiautomationcore.dll` 表示曾被讀取）。

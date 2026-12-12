@@ -193,6 +193,49 @@ pub fn group(procs: &[ProcessInfo]) -> (Vec<AppUsage>, usize) {
     (apps, denied)
 }
 
+/// Private working set of one application, for the composition bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resident {
+    pub name: String,
+    pub category: Category,
+    /// Processes whose private working set is known.
+    pub count: usize,
+    pub private_ws: u64,
+}
+
+/// Groups every process whose private working set is known by application,
+/// with the same rules as `group` (executable name, WebView2 under its host),
+/// sorted largest first. Unlike `group` this includes processes that cannot
+/// be opened: the figure comes from the system process list, so it only adds
+/// to the composition bar and gives them no row or action.
+pub fn residents(procs: &[ProcessInfo]) -> Vec<Resident> {
+    let by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    // (resident, web engine, all in session 0)
+    let mut groups: HashMap<String, (Resident, bool, bool)> = HashMap::new();
+    for p in procs {
+        let Some(private_ws) = p.private_ws else { continue };
+        let (name, via_webview2) = owner(p, &by_pid);
+        let g = groups.entry(name.to_lowercase()).or_insert_with(|| {
+            let r = Resident { name: name.to_owned(), category: Category::Application, count: 0, private_ws: 0 };
+            (r, false, true)
+        });
+        g.0.count += 1;
+        g.0.private_ws += private_ws;
+        g.1 |= via_webview2 || p.stats.as_ref().is_some_and(|s| s.chromium_child);
+        g.2 &= p.session == Some(0);
+    }
+    let mut out: Vec<Resident> = groups
+        .into_values()
+        .map(|(mut r, web_engine, all_services)| {
+            r.category = categorize(&r.name, web_engine, all_services);
+            r
+        })
+        .collect();
+    // Name breaks ties so the order is stable between samples.
+    out.sort_by(|a, b| b.private_ws.cmp(&a.private_ws).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
 /// Name of the application a process belongs to; for WebView2 helpers this is
 /// the first non-WebView2 ancestor. The flag tells whether attribution happened.
 fn owner<'a>(p: &'a ProcessInfo, by_pid: &HashMap<u32, &'a ProcessInfo>) -> (&'a str, bool) {
@@ -258,6 +301,7 @@ mod tests {
                 chromium_child: chromium,
                 listed: false,
             }),
+            private_ws: Some(40),
         }
     }
 
@@ -322,6 +366,29 @@ mod tests {
     fn only_user_facing_categories_are_idle_candidates() {
         let candidates: Vec<_> = Category::ALL.into_iter().filter(|c| c.idle_candidate()).collect();
         assert_eq!(candidates, [Category::Application, Category::WebApp, Category::Browser]);
+    }
+
+    #[test]
+    fn residents_include_unreadable_processes() {
+        let mut protected = proc(30, 1, "MsMpEng.exe", 0, 1, false);
+        protected.stats = None;
+        let mut unknown = proc(31, 1, "gone.exe", 1, 1, false);
+        unknown.private_ws = None;
+        let procs = [
+            proc(10, 1, "ms-teams.exe", 1, 100, false),
+            proc(11, 10, "msedgewebview2.exe", 1, 110, false),
+            protected,
+            unknown,
+        ];
+        let residents = residents(&procs);
+        let names: Vec<&str> = residents.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ms-teams.exe", "MsMpEng.exe"], "largest first; unknown figures are left out");
+        assert_eq!(residents[0].count, 2, "WebView2 counts under its host");
+        assert_eq!(residents[0].private_ws, 80);
+        assert_eq!(residents[0].category, Category::WebApp);
+        assert_eq!(residents[1].category, Category::Security);
+        let (apps, denied) = group(&procs);
+        assert!(find(&apps, "MsMpEng.exe").is_none() && denied == 1, "the table still leaves unreadable processes out");
     }
 
     #[test]

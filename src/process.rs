@@ -86,6 +86,11 @@ pub struct ProcessInfo {
     pub session: Option<u32>,
     /// `None` when the process cannot be opened (protected or higher privilege).
     pub stats: Option<ProcStats>,
+    /// Private working set from the system process list: pages only this
+    /// process uses that are in RAM now. Read for every process, openable or
+    /// not, for the memory composition bar only; `None` when the list could
+    /// not be read or did not have this process.
+    pub private_ws: Option<u64>,
 }
 
 pub struct ProcStats {
@@ -133,18 +138,17 @@ impl Collector {
                     name: String::from_utf16_lossy(&entry.szExeFile[..len]),
                     session: unsafe { ProcessIdToSessionId(pid, &mut session) }.ok().map(|_| session),
                     stats: self.stats_of(pid),
+                    private_ws: None,
                 });
             }
             ok = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
         }
         unsafe { CloseHandle(snap)? };
 
-        // Virtual machine processes deny even a limited query to a normal
-        // user, but the system process list still carries their figures.
-        // Only these are filled in; other unreadable processes stay unread.
-        if out.iter().any(needs_listing)
-            && let Some(listed) = self.system_list()
-        {
+        // Read once per sample: it gives every process's private working set
+        // (composition bar) and the figures of virtual machine processes,
+        // which deny even a limited query to a normal user.
+        if let Some(listed) = self.system_list() {
             fill_from_list(&mut out, listed);
         }
 
@@ -197,7 +201,7 @@ impl Collector {
 
     /// Every process from `NtQuerySystemInformation`, keyed by PID. Read-only:
     /// no process is opened.
-    fn system_list(&mut self) -> Option<HashMap<u32, Listed>> {
+    pub(crate) fn system_list(&mut self) -> Option<HashMap<u32, Listed>> {
         let mut size = self.list_size.max(256 * 1024);
         for _ in 0..4 {
             // u64 elements keep the entries aligned.
@@ -232,12 +236,17 @@ fn needs_listing(p: &ProcessInfo) -> bool {
     p.stats.is_none() && classify::is_virtual_machine(&p.name)
 }
 
-/// Fills in the figures of unopenable virtual machine processes from the
-/// system process list. The name must match too, in case the PID was reused
-/// between the two snapshots.
+/// Takes every process's private working set from the system process list,
+/// and fills in the other figures of unopenable virtual machine processes
+/// only; other unreadable processes stay unread. The name must match too, in
+/// case the PID was reused between the two snapshots.
 fn fill_from_list(procs: &mut [ProcessInfo], mut listed: HashMap<u32, Listed>) {
-    for p in procs.iter_mut().filter(|p| needs_listing(p)) {
-        if let Some(l) = listed.remove(&p.pid).filter(|l| l.name.eq_ignore_ascii_case(&p.name)) {
+    for p in procs.iter_mut() {
+        let Some(l) = listed.remove(&p.pid).filter(|l| l.name.eq_ignore_ascii_case(&p.name)) else {
+            continue;
+        };
+        p.private_ws = Some(l.private_ws);
+        if needs_listing(p) {
             p.session = p.session.or(Some(l.session));
             p.stats = Some(l.stats);
         }
@@ -249,12 +258,15 @@ pub(crate) struct Listed {
     pub name: String,
     pub session: u32,
     pub stats: ProcStats,
+    /// Private working set in bytes.
+    pub private_ws: u64,
 }
 
 /// Byte offsets within a `SYSTEM_PROCESS_INFORMATION` entry. Documented fields
-/// come from the windows crate's definition. The start and CPU times sit in its
-/// `Reserved1` and the I/O byte counts in `Reserved7`; that layout has been
-/// the same since Windows Vista and is what Task Manager and `Get-Process` read.
+/// come from the windows crate's definition. The private working set and the
+/// start and CPU times sit in its `Reserved1` and the I/O byte counts in
+/// `Reserved7`; that layout has been the same since Windows Vista (the private
+/// working set since Windows 7) and is what Task Manager and `Get-Process` read.
 mod spi {
     use std::mem::offset_of;
 
@@ -264,6 +276,8 @@ mod spi {
 
     pub const SIZE: usize = size_of::<Spi>();
     pub const NEXT: usize = offset_of!(Spi, NextEntryOffset);
+    /// WorkingSetPrivateSize: the first 8 bytes of `Reserved1`.
+    pub const PRIVATE_WS: usize = offset_of!(Spi, Reserved1);
     /// CreateTime, UserTime, KernelTime: after WorkingSetPrivateSize,
     /// HardFaultCount, NumberOfThreadsHighWatermark and CycleTime.
     pub const CREATE_TIME: usize = offset_of!(Spi, Reserved1) + 24;
@@ -339,7 +353,8 @@ fn parse_entry(buf: &[u8], entry: &[u8], base: usize) -> Option<(u32, Listed)> {
         chromium_child: false,
         listed: true,
     };
-    Some((pid, Listed { name, session: u32_at(entry, spi::SESSION)?, stats }))
+    let private_ws = u64_at(entry, spi::PRIVATE_WS)?;
+    Some((pid, Listed { name, session: u32_at(entry, spi::SESSION)?, stats, private_ws }))
 }
 
 fn ticks(t: FILETIME) -> u64 {
@@ -400,6 +415,7 @@ mod tests {
         kernel: u64,
         private: usize,
         working_set: usize,
+        private_ws: u64,
     }
 
     fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
@@ -422,6 +438,7 @@ mod tests {
             put(&mut buf, at + spi::KERNEL_TIME, &e.kernel.to_ne_bytes());
             put(&mut buf, at + spi::PRIVATE, &e.private.to_ne_bytes());
             put(&mut buf, at + spi::WORKING_SET, &e.working_set.to_ne_bytes());
+            put(&mut buf, at + spi::PRIVATE_WS, &e.private_ws.to_ne_bytes());
             for (i, n) in [1u64, 2, 3, 10, 20, 30].iter().enumerate() {
                 put(&mut buf, at + spi::IO_BYTES - 24 + i * 8, &n.to_ne_bytes());
             }
@@ -441,7 +458,7 @@ mod tests {
     }
 
     fn fake(pid: usize, name: &'static str) -> Fake {
-        Fake { pid, name, created: 1000 + pid as u64, user: 5, kernel: 7, private: 900 << 20, working_set: 40 << 20 }
+        Fake { pid, name, created: 1000 + pid as u64, user: 5, kernel: 7, private: 900 << 20, working_set: 40 << 20, private_ws: 30 << 20 }
     }
 
     #[test]
@@ -456,6 +473,7 @@ mod tests {
         assert_eq!(vm.stats.cpu_time, 12, "user + kernel time");
         assert_eq!(vm.stats.private, 900 << 20);
         assert_eq!(vm.stats.working_set, 40 << 20);
+        assert_eq!(vm.private_ws, 30 << 20);
         assert_eq!(vm.stats.io_bytes, 60, "transfer counts only, not operation counts");
         assert!(vm.stats.listed);
         assert!(!vm.stats.chromium_child);
@@ -479,7 +497,7 @@ mod tests {
     }
 
     fn info(pid: u32, name: &str, stats: Option<ProcStats>) -> ProcessInfo {
-        ProcessInfo { pid, parent_pid: 4, name: name.into(), session: None, stats }
+        ProcessInfo { pid, parent_pid: 4, name: name.into(), session: None, stats, private_ws: None }
     }
 
     fn listed(name: &str, private: u64) -> Listed {
@@ -492,7 +510,7 @@ mod tests {
             chromium_child: false,
             listed: true,
         };
-        Listed { name: name.into(), session: 0, stats }
+        Listed { name: name.into(), session: 0, stats, private_ws: private / 2 }
     }
 
     #[test]
@@ -526,6 +544,8 @@ mod tests {
         assert!(!procs[1].stats.as_ref().unwrap().listed, "readable processes keep their own figures");
         assert!(procs[2].stats.is_none(), "other unreadable processes stay unread");
         assert!(procs[3].stats.is_none(), "a reused PID with another name is not taken");
+        // The private working set is taken for every process whose name matches.
+        assert_eq!(procs.iter().map(|p| p.private_ws).collect::<Vec<_>>(), [Some(450), Some(0), Some(0), None]);
     }
 
     /// Diagnostic against this machine, like the audio one:
@@ -560,5 +580,36 @@ mod tests {
         assert_eq!(own.stats.created, ticks(c), "start time sits where expected");
         assert!(own.stats.cpu_time > 0 && own.stats.cpu_time <= ticks(k) + ticks(u));
         assert!(own.stats.private > 0 && own.stats.working_set > 0);
+    }
+
+    /// The private working set's position, checked against
+    /// `PROCESS_MEMORY_COUNTERS_EX2` for this process. Both are read a moment
+    /// apart, so they only have to agree closely.
+    #[test]
+    fn real_list_private_working_set_matches_memory_counters() {
+        use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2;
+        let me = std::process::id();
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, me) }.unwrap();
+        let read = || {
+            let mut pmc = PROCESS_MEMORY_COUNTERS_EX2 {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+                ..Default::default()
+            };
+            unsafe { GetProcessMemoryInfo(handle, &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, pmc.cb) }.unwrap();
+            pmc.PrivateWorkingSetSize as u64
+        };
+        let before = read();
+        let list = Collector::default().system_list().expect("system process list");
+        let after = read();
+        unsafe { CloseHandle(handle) }.unwrap();
+        let own = &list[&me];
+        let (lo, hi) = (before.min(after), before.max(after));
+        let slack = 4 << 20;
+        assert!(own.private_ws > 0 && own.private_ws <= own.stats.working_set);
+        assert!(
+            own.private_ws + slack >= lo && own.private_ws <= hi + slack,
+            "list {} vs counters {before}..{after}",
+            own.private_ws
+        );
     }
 }

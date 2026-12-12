@@ -12,7 +12,7 @@ use rust_i18n::t;
 
 use crate::activity::Status;
 use crate::bridge::{Bridge, BrowserTabs, Discard};
-use crate::classify::{AppUsage, Category, ProcDetail};
+use crate::classify::{self, AppUsage, Category, ProcDetail};
 use crate::close::{self, Closing, Outcome, Refusal};
 use crate::growth::{self, Growth};
 use crate::history::{History, Range};
@@ -279,8 +279,10 @@ impl App {
         let mut gov = lock(&self.governor);
         for action in actions {
             match action {
+                // Each action checks the category again, so system, security, VM
+                // and service processes are never opened whatever the UI sent.
                 Action::Lower(name) => {
-                    if let Some(app) = snap.apps.iter().find(|a| a.name == name) {
+                    if let Some(app) = snap.apps.iter().find(|a| a.name == name && a.category.idle_candidate()) {
                         gov.lower(app);
                     }
                 }
@@ -296,7 +298,8 @@ impl App {
                 }
                 Action::RestoreAll => gov.restore_all(),
                 Action::Trim(name) => {
-                    let targets: Vec<_> = snap.apps.iter().filter(|a| a.name == name).cloned().collect();
+                    let targets: Vec<_> =
+                        snap.apps.iter().filter(|a| a.name == name && a.category.idle_candidate()).cloned().collect();
                     start_trim(&mut self.controls, targets);
                 }
                 Action::TrimLongIdle => {
@@ -313,7 +316,10 @@ impl App {
                 }
                 Action::Close(name) => {
                     if self.controls.closing.is_none()
-                        && let Some(app) = snap.apps.iter().find(|a| a.name == name)
+                        && let Some(app) = snap
+                            .apps
+                            .iter()
+                            .find(|a| a.name == name && matches!(a.category, Category::Application | Category::WebApp))
                     {
                         let private = app.private;
                         match close::request(app, Instant::now()) {
@@ -1005,7 +1011,12 @@ fn apps_card(
                         if expander(ui, open, egui::Id::unique(("app-tree", &key))).clicked() {
                             toggle = Some(Toggle::App(key));
                         }
-                        ui.label(&a.name);
+                        let name = ui.label(&a.name);
+                        if let Some(help) = vm_help(a) {
+                            let icon = ui.add(egui::Label::new(RichText::new("ⓘ").size(12.0).color(MUTED)).selectable(false));
+                            icon.on_hover_cursor(egui::CursorIcon::Help).on_hover_text(&help);
+                            name.on_hover_text(help);
+                        }
                     });
                     row.col(|ui| {
                         chip(ui, &t!(a.category.label_key()), category_color(a.category));
@@ -1077,6 +1088,19 @@ const PROC_ROW: f32 = 24.0;
 const ARROW: f32 = 14.0;
 /// Horizontal step per tree level.
 const INDENT: f32 = 16.0;
+
+/// Hover text for virtual machine rows: what guest memory is, and where the
+/// figures come from when memwarden could not open the processes.
+fn vm_help(app: &AppUsage) -> Option<String> {
+    let mut parts = Vec::new();
+    if classify::is_guest_memory(&app.name) {
+        parts.push(t!("vm.guest_help"));
+    }
+    if app.procs.iter().any(|d| d.listed) {
+        parts.push(t!("vm.listed_help"));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
 
 /// Expand/collapse arrow with a tooltip.
 fn expander(ui: &mut Ui, open: bool, id: egui::Id) -> egui::Response {

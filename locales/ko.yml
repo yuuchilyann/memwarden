@@ -140,3 +140,6 @@ tree.expand: "프로세스 표시"
 tree.collapse: "프로세스 숨기기"
 tree.pid: "PID %{pid}"
 tree.parent: "부모 프로세스 PID %{pid}"
+
+vm.guest_help: "가상 머신이나 컨테이너(Hyper-V, WSL 2 등)의 게스트 메모리입니다. memwarden은 합계만 볼 수 있고 가상 머신 내부는 볼 수 없습니다.\n\nWSL 2 수치에는 Linux 파일 캐시가 포함되며, Linux가 해제해야 Windows로 돌아갑니다. 속도는 .wslconfig의 autoMemoryReclaim 설정에 따라 다릅니다.\n\n이름이 같은 vmmem 프로세스가 여러 개면 이 행에 합쳐집니다. 펼치면 PID별로 볼 수 있습니다."
+vm.listed_help: "시스템 프로세스 목록에서 읽은 값입니다. 관리자 권한이 없으면 memwarden이 이 프로세스를 열 수 없어 메모리와 CPU 시간만 읽습니다."

@@ -140,3 +140,6 @@ tree.expand: "Show processes"
 tree.collapse: "Hide processes"
 tree.pid: "PID %{pid}"
 tree.parent: "Parent PID %{pid}"
+
+vm.guest_help: "Guest memory of a virtual machine or container (Hyper-V, WSL 2 and others). memwarden sees only the total, not what runs inside the VM.\n\nFor WSL 2 this includes Linux's file cache, which goes back to Windows only once Linux frees it; how fast depends on the autoMemoryReclaim setting in .wslconfig.\n\nSeveral vmmem processes with the same name are combined in this row; expand it to see each PID."
+vm.listed_help: "Figures from the system process list: without administrator rights memwarden cannot open this process, only read its memory and CPU time."

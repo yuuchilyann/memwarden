@@ -140,3 +140,6 @@ tree.expand: "プロセスを表示"
 tree.collapse: "プロセスを隠す"
 tree.pid: "PID %{pid}"
 tree.parent: "親プロセス PID %{pid}"
+
+vm.guest_help: "仮想マシンやコンテナー（Hyper-V、WSL 2 など）のゲストメモリです。memwarden に見えるのは合計だけで、仮想マシンの中身は見えません。\n\nWSL 2 の値には Linux のファイルキャッシュが含まれ、Linux が解放してから Windows に戻ります。速さは .wslconfig の autoMemoryReclaim 設定によります。\n\n同じ名前の vmmem プロセスが複数あるとこの行にまとめられます。展開すると PID ごとに表示されます。"
+vm.listed_help: "システムのプロセス一覧から取得した値です。管理者権限がないとこのプロセスを開けないため、メモリと CPU 時間だけを読み取っています。"

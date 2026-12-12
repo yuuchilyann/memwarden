@@ -63,7 +63,12 @@ impl Governor {
     }
 
     /// Lowers every process of `app`. Returns how many could not be changed.
+    /// Only idle candidates are touched: system, security, VM and service
+    /// processes are never opened.
     pub fn lower(&mut self, app: &AppUsage) -> usize {
+        if !app.category.idle_candidate() {
+            return 0;
+        }
         let key = app.name.to_lowercase();
         let entry = self.lowered.entry(key.clone()).or_default();
         let failed = lower_instances(entry, &app.instances);
@@ -254,6 +259,19 @@ mod tests {
         assert!(gov.is_lowered("CMD.EXE"));
 
         gov.restore("cmd.exe");
+        assert_eq!(get_priority(inst), Some(original));
+        assert_eq!(gov.lowered_count(), 0);
+        let _ = child.kill();
+    }
+
+    #[test]
+    fn other_categories_are_never_lowered() {
+        let (mut child, inst) = spawn_child();
+        let original = get_priority(inst).unwrap();
+        let mut gov = Governor::with_journal(Some(journal()));
+        let mut vm = app(inst, Status::Idle(Duration::ZERO));
+        vm.category = Category::VirtualMachine;
+        assert_eq!(gov.lower(&vm), 0);
         assert_eq!(get_priority(inst), Some(original));
         assert_eq!(gov.lowered_count(), 0);
         let _ = child.kill();

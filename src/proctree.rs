@@ -130,7 +130,7 @@ mod tests {
     use super::*;
 
     fn p(pid: u32, parent_pid: u32, created: u64, private: u64) -> ProcDetail {
-        ProcDetail { pid, created, parent_pid, exe: None, private, working_set: 0, cpu_pct: 0.0 }
+        ProcDetail { pid, created, parent_pid, exe: None, private, working_set: 0, cpu_pct: 0.0, listed: false }
     }
 
     /// `(pid, depth)` of each visible row.

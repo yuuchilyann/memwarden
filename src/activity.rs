@@ -164,7 +164,7 @@ mod tests {
             parent_pid: 0,
             name: "app.exe".into(),
             session: Some(1),
-            stats: Some(ProcStats { private: 0, working_set: 0, created: 1, cpu_time, io_bytes, chromium_child: false }),
+            stats: Some(ProcStats { private: 0, working_set: 0, created: 1, cpu_time, io_bytes, chromium_child: false, listed: false }),
         }
     }
 
@@ -255,6 +255,7 @@ mod tests {
                 private: 0,
                 working_set: 0,
                 cpu_pct: 0.0,
+                listed: false,
             })
             .to_vec();
         t.update(&[proc(1, 0, 0), proc(2, 0, 0)], &mut apps, None, &HashSet::new(), start);

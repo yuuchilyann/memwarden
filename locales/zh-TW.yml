@@ -140,3 +140,6 @@ tree.expand: "顯示各個處理程序"
 tree.collapse: "隱藏處理程序"
 tree.pid: "PID %{pid}"
 tree.parent: "父處理程序 PID %{pid}"
+
+vm.guest_help: "虛擬機或容器（Hyper-V、WSL 2 等）的客體記憶體。memwarden 只看得到總量，看不到虛擬機內部在做什麼。\n\nWSL 2 的數字包含 Linux 的檔案快取，要等 Linux 釋放後才會還給 Windows；快慢取決於 .wslconfig 的 autoMemoryReclaim 設定。\n\n同名的多個 vmmem 程序會合併成這一列，展開可看各個 PID。"
+vm.listed_help: "數值取自系統程序清單：沒有系統管理員權限時，memwarden 無法開啟這個程序，只能讀取它的記憶體與 CPU 時間。"

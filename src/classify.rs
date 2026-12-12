@@ -64,15 +64,27 @@ const SECURITY: &[&str] = &[
     "mbamservice.exe", "mbam.exe", "ekrn.exe", "bdservicehost.exe", "ccsvchst.exe",
     "glasswire.exe", "gwctlsrv.exe",
 ];
+// vmms.exe (Hyper-V Virtual Machine Management) and wslservice.exe (WSL) manage
+// VMs like vmcompute.exe; non-administrators cannot open them either.
 const VIRTUAL_MACHINE: &[&str] = &[
-    "vmmem", "vmmemcmzygote", "vmmemwsl", "vmwp.exe", "vmcompute.exe", "virtualboxvm.exe",
-    "vboxsvc.exe", "vmware-vmx.exe", "qemu-system-x86_64.exe",
+    "vmmem", "vmmemcmzygote", "vmmemwsl", "vmwp.exe", "vmcompute.exe", "vmms.exe", "wslservice.exe",
+    "virtualboxvm.exe", "vboxsvc.exe", "vmware-vmx.exe", "qemu-system-x86_64.exe",
 ];
 const BROWSER: &[&str] = &[
     "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
     "whale.exe", "arc.exe", "thorium.exe", "librewolf.exe", "waterfox.exe",
 ];
 const WEBVIEW2: &str = "msedgewebview2.exe";
+
+/// Whether `name` is a known virtual machine process.
+pub fn is_virtual_machine(name: &str) -> bool {
+    VIRTUAL_MACHINE.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// Process that holds a virtual machine's guest memory (Hyper-V, WSL 2, sandboxes).
+pub fn is_guest_memory(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("vmmem")
+}
 
 /// All processes of one application (one executable name).
 #[derive(Clone)]
@@ -110,6 +122,8 @@ pub struct ProcDetail {
     pub working_set: u64,
     /// Share of total CPU capacity. Set by the activity tracker.
     pub cpu_pct: f32,
+    /// Figures come from the system process list, since the process could not be opened.
+    pub listed: bool,
 }
 
 struct Group {
@@ -162,6 +176,7 @@ pub fn group(procs: &[ProcessInfo]) -> (Vec<AppUsage>, usize) {
             private: stats.private,
             working_set: stats.working_set,
             cpu_pct: 0.0,
+            listed: stats.listed,
         });
         g.web_engine |= stats.chromium_child || via_webview2;
         g.all_services &= p.session == Some(0);
@@ -241,6 +256,7 @@ mod tests {
                 cpu_time: 0,
                 io_bytes: 0,
                 chromium_child: chromium,
+                listed: false,
             }),
         }
     }
@@ -292,6 +308,11 @@ mod tests {
         assert_eq!(categorize("svchost.exe", false, true), Category::System);
         assert_eq!(categorize("MsMpEng.exe", false, true), Category::Security);
         assert_eq!(categorize("vmmem", false, false), Category::VirtualMachine);
+        assert_eq!(categorize("WslService.exe", false, true), Category::VirtualMachine);
+        assert_eq!(categorize("vmms.exe", false, true), Category::VirtualMachine);
+        assert!(is_virtual_machine("vmmemWSL") && is_virtual_machine("vmmemCmZygote"));
+        assert!(!is_virtual_machine("wslhost.exe"));
+        assert!(is_guest_memory("vmmemWSL") && !is_guest_memory("vmwp.exe"));
         assert_eq!(categorize("chrome.exe", true, false), Category::Browser);
         assert_eq!(categorize("someservice.exe", false, true), Category::Service);
         assert_eq!(categorize("notepad.exe", false, false), Category::Application);

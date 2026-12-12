@@ -28,7 +28,7 @@ searchhost.exe spoolsv.exe conhost.exe dllhost.exe audiodg.exe wudfhost.exe expl
 startmenuexperiencehost.exe textinputhost.exe lockapp.exe applicationframehost.exe systemsettings.exe wmiprvse.exe
 dashost.exe smartscreen.exe msmpeng.exe nissrv.exe mpdefendercoreservice.exe securityhealthservice.exe
 securityhealthsystray.exe avp.exe avpui.exe adguardsvc.exe adguard.exe mbamservice.exe mbam.exe ekrn.exe
-bdservicehost.exe ccsvchst.exe glasswire.exe gwctlsrv.exe vmmem vmmemcmzygote vmmemwsl vmwp.exe vmcompute.exe
+bdservicehost.exe ccsvchst.exe glasswire.exe gwctlsrv.exe vmmem vmmemcmzygote vmmemwsl vmwp.exe vmcompute.exe vmms.exe wslservice.exe
 virtualboxvm.exe vboxsvc.exe vmware-vmx.exe qemu-system-x86_64.exe chrome.exe msedge.exe firefox.exe brave.exe
 opera.exe vivaldi.exe whale.exe arc.exe thorium.exe librewolf.exe waterfox.exe pwsh.exe""".split())
 EXCLUDE |= {"secure system", "memory compression", "system idle process"}

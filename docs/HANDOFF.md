@@ -64,6 +64,7 @@ $env:MEMWARDEN_LANG = "ja"; cargo run   # 強制指定語言（zh-TW / en / ja /
 ```
 
 以系統管理員身分執行可讀取全部程序；否則受保護程序（例如防毒軟體）會被計入「無法讀取」。
+例外是虛擬機程序（`vmmem`、`vmwp.exe`、`vmms.exe`、`wslservice.exe` 等）：打不開時改從系統程序清單讀數字，仍會顯示。
 
 ### 3.1 發佈流程
 
@@ -116,8 +117,8 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
 | `src/app.rs` | 儀表板 UI 與狀態（歷史資料、篩選、語言、程序樹展開狀態、各種操作的確認與結果） |
 | `src/sampler.rs` | 背景取樣執行緒，避免列舉程序時卡住 UI |
 | `src/system.rs` | 系統層級：`GlobalMemoryStatusEx`、`GetPerformanceInfo` |
-| `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序 |
-| `src/classify.rs` | 依執行檔名分組成「應用程式」、WebView2 歸屬到擁有者、分類（系統／安全／虛擬機／服務／瀏覽器／Web 技術／一般） |
+| `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序；虛擬機程序打不開時改用 `NtQuerySystemInformation(SystemProcessInformation)` 的系統程序清單（`parse_process_list` 為純邏輯，`ProcStats::listed` 標示來源） |
+| `src/classify.rs` | 依執行檔名分組成「應用程式」、WebView2 歸屬到擁有者、分類（系統／安全／虛擬機／服務／瀏覽器／Web 技術／一般）；`is_virtual_machine` 決定哪些打不開的程序可從系統程序清單補數字 |
 | `src/activity.rs` | 跨取樣追蹤 CPU、I/O、前景，判定使用中／不活躍／閒置；也填入每個程序的 CPU |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
@@ -156,6 +157,9 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
 
 - **寫入界線**：會改變其他程序的操作只能放在 `priority.rs`（優先權）與 `trim.rs`（修剪），只能由使用者觸發，
   且不得留下無法還原的狀態。開啟程序一律經 `process::open_instance`（檢查 PID + 啟動時間）。其他模組開啟程序只能用 `PROCESS_QUERY_LIMITED_INFORMATION`。
+  `process.rs` 的 `NtQuerySystemInformation(SystemProcessInformation)` 是唯讀查詢，不開啟程序，只用來補虛擬機程序的數字。
+  `App::apply` 套用降低優先權、修剪、關閉前會再檢查程式的類別（關閉只限一般應用程式與 Web 技術應用），`Governor::lower` 也拒絕非閒置候選的類別，
+  所以系統、安全、虛擬機、服務類別的程序不會被開啟。
   `Governor` 由 UI 與取樣執行緒共用（`Arc<Mutex<_>>`）；UI 的操作先收集成 `Action`，畫面繪製完再套用。
   `bridge.rs` 不直接改變任何程序，只在使用者按下按鈕時請擴充功能丟棄閒置分頁，實際丟棄由瀏覽器執行。
   `close.rs` 只在使用者確認關閉某個程式後，對它可見的最上層視窗送 `WM_CLOSE`（等同按 X），
@@ -200,10 +204,10 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 59 項 + host 10 項），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 64 項 + host 10 項），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
-   純邏輯：`classify.rs` 分類與 WebView2 歸屬、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
+   純邏輯：`classify.rs` 分類與 WebView2 歸屬、`process.rs` 系統程序清單解析與虛擬機程序補值、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
    `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
    `close.rs`（以 PowerShell 開一個縮小的 WinForms 視窗再送 `WM_CLOSE`，測試期間工作列會短暫出現它），
@@ -221,6 +225,9 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    `WM_MOUSEMOVE` + `WM_LBUTTONDOWN/UP`（client 座標）；只移動滑鼠並等 2–3 秒也能讓懸停說明出現在截圖中。
    文字輸入要送 `WM_KEYDOWN/UP`（winit 由按鍵產生文字），另外送 `WM_CHAR` 會重複輸入。
 3. 音訊偵測可對真實系統執行診斷：`cargo test audio -- --ignored --nocapture`（印出正在播放／錄音的 PID）。
+   虛擬機程序：`cargo test vm_processes -- --ignored --nocapture`（以目前權限印出虛擬機類別各程序的私有記憶體、工作集、
+   是否取自系統程序清單，以及「無法讀取」的數量），可和 `Get-Process vmmem*,vmwp,vmcompute,vmms,wslservice` 對照。
+   `process.rs` 的 `real_list_matches_get_process_times` 以本程序檢查系統程序清單的啟動時間位置（Windows 改版時先看它）。
 4. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件
    （`i18n`、`tabs`、`storage`、`runtime`），用本機 HTTP 伺服器開啟 `popup.html` 檢查。
@@ -247,6 +254,14 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 - UWP 應用程式的前景視窗屬於 `ApplicationFrameHost.exe`，前景偵測無法對應到實際的 UWP 程序；
   它們仍可由 CPU／I/O 判定活動。
 - 分類依賴 `classify.rs` 中的已知清單；不在清單內的安全軟體會被歸為一般應用程式。
+- 虛擬機程序（`vmmem` 等）只顯示主機看得到的總量，看不到虛擬機內部。`vmmem` 的私有記憶體與工作集可能差很多
+  （實測 vmmem 私有約 862 MB、工作集約 39 MB；vmmemCmZygote 私有約 817 MB、工作集 0），
+  工作管理員「記憶體」欄顯示的是私有工作集，所以和 memwarden 的兩個數字都可能不同。
+  WSL 2 的數字包含 Linux 檔案快取，要等 Linux 釋放才會還給 Windows（取決於 `.wslconfig` 的 `autoMemoryReclaim`）。
+  一般權限時這些數字取自系統程序清單（`SYSTEM_PROCESS_INFORMATION`），啟動時間與 CPU／I/O 位於 Windows SDK 標為保留的欄位，
+  版面自 Vista 起未變，`Get-Process` 也讀同一份資料；若 Windows 改版造成錯位，`real_list_matches_get_process_times` 會失敗。
+  同名的多個 `vmmem` 程序合併成一列（展開可看各 PID）；Microsoft 文件只說明啟動虛擬機或容器時會建立 vmmem 程序，
+  沒有說明是否每台各一個。`wslhost.exe`、`wslrelay.exe` 等在使用者工作階段執行的 WSL 輔助程序不在虛擬機清單，仍歸為一般應用程式。
 - 有程式透過 UI Automation 讀取 memwarden 的介面時（eframe 的 `accesskit`；例如輔助工具、會讀取其他視窗的 AI
   或翻譯工具），memwarden 的私有記憶體會隨讀取次數增加（實測每 2 秒讀一次約 +3 MB／分），對方結束或釋放後歸還。
   量測自身占用時要確認沒有這類程式（`Get-Process -Id <pid> -Module` 出現 `uiautomationcore.dll` 表示曾被讀取）。

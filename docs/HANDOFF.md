@@ -118,6 +118,17 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
 記憶體組成長條（`composition.rs`）在 sampler 執行緒算好放進 `Snapshot`：
 `classify::residents` 依 `group` 的規則把私有工作集歸成程式，`compose` 再加上系統各段，各段總和等於 `phys_total`。
 
+```
+UI 執行緒                                   pfnmap 執行緒（使用者按「掃描」時才啟動，同時只有一個）
+  composition_card「實體分頁地圖…」            ProfilePrivilege::enable（自己的 token；結束時還原）
+  → PfnView（egui 視窗）                       Superfetch 範圍 → 每批 65,536 頁 PFN 查詢
+      開啟時讀登錄的 RAM 範圍畫輪廓    ◀─mpsc─   → Accumulator（每批立即併入 64×64 格，不留逐頁資料）
+      Running::poll、Progress（原子計數）        系統程序清單（掃描前後各一次）+ 私有來源
+      網格畫成一個 Mesh，換資料／模式才重建       → resolve（多種比對取最好）→ classify::app_names → PfnMap
+```
+
+實體分頁地圖的結果（`PfnMap`）只放在 `PfnView` 裡，關閉視窗或結束時丟棄，不寫檔、不記錄。
+
 | 檔案 | 職責 |
 |---|---|
 | `src/main.rs` | 進入點、視窗設定、`rust_i18n::i18n!` 巨集 |
@@ -128,6 +139,10 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
 | `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序；每次取樣讀一次 `NtQuerySystemInformation(SystemProcessInformation)` 的系統程序清單：所有程序的私有工作集（`ProcessInfo::private_ws`），以及打不開的虛擬機程序的數字（`parse_process_list` 為純邏輯，`ProcStats::listed` 標示來源） |
 | `src/classify.rs` | 依執行檔名分組成「應用程式」、WebView2 歸屬到擁有者、分類（系統／安全／虛擬機／服務／瀏覽器／Web 技術／一般）；`is_virtual_machine` 決定哪些打不開的程序可從系統程序清單補數字；`residents` 以相同規則把所有程序（含打不開的）的私有工作集歸成程式，只給組成長條用 |
 | `src/activity.rs` | 跨取樣追蹤 CPU、I/O、前景，判定使用中／不活躍／閒置；也填入每個程序的 CPU |
+| `src/pfnlayout.rs` | 實體分頁地圖用的未公開 Superfetch 結構位元組版面（純邏輯，附出處）：記憶體範圍 V1/V2、登錄 `CM_RESOURCE_LIST`（x64 每個描述元 20 位元組）、PFN 查詢請求、`MMPFN_IDENTITY` 位元欄位、私有來源 |
+| `src/pfngrid.rs` | 實體分頁地圖的純邏輯：分頁歸類（六類用途 + 未讀取 + 位址空洞）、分批併入 64×64 格（每格各用途頁數與各程式頁數）、擁有者鍵值比對（多種方式計分取最好，`MIN_COVERAGE` 90%）、依程式名稱合併、單一程式的分布與固定色階 |
+| `src/pfnmap.rs` | 實體分頁地圖的掃描（唯讀，背景執行緒）：唯一啟用 `SeProfileSingleProcessPrivilege`（自己的 token，只在掃描期間）與使用 Superfetch 查詢的模組；登錄 RAM 範圍（一般權限）；是否以系統管理員執行 |
+| `src/pfnview.rs` | 實體分頁地圖視窗（egui `Window`）：一般權限畫登錄輪廓；掃描按鈕與進度；用途／單一程式兩種檢視；滑鼠停留顯示位址與前 5 名；`MEMWARDEN_PFNMAP_VERIFY` 只供驗證腳本使用 |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
 | `src/trim.rs` | 修剪長時間閒置程式的工作集，在背景執行緒進行並回報實際移出量（M5） |
@@ -153,6 +168,8 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
 | `src/i18n.rs` | 語言列舉、偵測 Windows 顯示語言 |
 | `locales/*.yml` | 介面文字（每語言一檔，缺字回退英文） |
 | `scripts/capture-window.ps1` | 擷取 memwarden 視窗截圖（驗證 UI 用） |
+| `scripts/verify-pfnmap.ps1` | 實體分頁地圖驗證：每個畫面以環境變數各啟動一次 memwarden、等標題出現預期狀態後擷圖，再只停止它；`-Scan` 需要系統管理員，`-DryRun` 一般權限跑流程 |
+| `scripts/verify-pfnmap-admin.ps1` | 在系統管理員 PowerShell 執行上面的腳本加 `-Scan`（使用者執行；Claude 無法按 UAC） |
 | `scripts/package.ps1` | 建置發佈版並打包 zip（CI 的 release workflow 也用它）；標籤版本須等於 `Cargo.toml` |
 | `scripts/make-icon.py` | 繪製圖示（Python + Pillow），只在修改圖示時執行，產物已提交 |
 | `scripts/growth-logger.ps1` | M8 觀察用：每 15 秒讀 `Win32_Process`（不讀命令列），每分鐘把各程式私有記憶體最低值寫入 `reports\growth-log.csv` |
@@ -175,6 +192,10 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
   `close.rs` 只在使用者確認關閉某個程式後，對它可見的最上層視窗送 `WM_CLOSE`（等同按 X），
   不結束程序、不開啟具寫入權限的程序控制代碼。這是唯一無法還原的操作，所以只能逐一確認，不做批次或自動關閉。
   `pagefile.rs` 只讀分頁檔設定，不修改；「調整分頁檔…」只開啟 Windows 的「效能選項」，由使用者自己在那裡設定。
+  `pfnmap.rs` 是唯一啟用 `SeProfileSingleProcessPrivilege` 的地方：只在使用者按「掃描」後的背景執行緒中，對 memwarden 自己的
+  token 啟用，掃描結束就還原成原本的狀態。它也是唯一使用未公開 `SystemSuperfetchInformation` 的模組，只用三個查詢類別
+  （記憶體範圍、PFN 查詢、私有來源）；不呼叫 `NtSetSystemInformation` 或任何記憶體清單命令、不開啟其他程序、不啟用
+  `SeDebugPrivilege`。擁有者只用系統程序清單（掃描前後各讀一次，只有映像檔名稱）與私有來源比對，不讀命令列。
 - **i18n**：使用者看得到的字串一律加入四個 `locales/*.yml`，用 `t!("key", name = value)`。
   鍵名用「區塊.項目」（例如 `kpi.commit.title`）。
   翻譯在編譯期內嵌，**只改 `.yml` 不會觸發重新編譯**，介面會顯示鍵名；改完先 `touch src/main.rs`
@@ -188,6 +209,7 @@ apps_card 展開某個程式時才用 `proctree` 建樹，表格用 `heterogeneo
   - 分頁的 URL、標題只留在擴充功能內；memwarden 只收到分頁計數。擴充功能不載入 favicon（會連網）。
   - 登錄只由 `integration.rs` 在使用者勾選「瀏覽器整合」時寫入 HKCU 的兩個 Native Messaging 機碼，取消勾選即刪除；
     其他模組與 host 都不寫登錄。
+  - 實體分頁地圖的掃描結果只在記憶體中，關閉視窗或結束時丟棄，不寫檔、不記錄；程序名稱只顯示在畫面上。
   - 本機只寫入三個檔案：UI 設定（`%APPDATA%\memwarden`，由 eframe 管理）、啟用瀏覽器整合時的
     host 資訊清單（`%LOCALAPPDATA%\memwarden\com.memwarden.host.json`），與還原紀錄檔
     （`%LOCALAPPDATA%\memwarden\lowered-priorities.txt`，只有數字，沒有降低任何程式時會刪除）。
@@ -214,12 +236,14 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 72 項 + host 10 項），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 99 項 + host 10 項），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
    純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
    `composition.rs` 前 N 名加「其他」、負餘數夾成 0、總和等於總量、無計數器時的合併段、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
-   `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定。
+   `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定、
+   `pfnlayout.rs` Superfetch 結構與登錄 `CM_RESOURCE_LIST`（本機實際值）、`pfngrid.rs` 分頁歸類、格子彙總、擁有者比對、色階、
+   `pfnview.rs` 數字格式與 4,096 格的 Mesh 建立耗時。`pfnmap.rs` 的一般測試只讀登錄並確認一般權限下拒絕掃描。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
    `close.rs`（以 PowerShell 開一個縮小的 WinForms 視窗再送 `WM_CLOSE`，測試期間工作列會短暫出現它），
    `integration.rs`（暫時的 `HKCU\Software\memwarden-test-*` 機碼）。
@@ -245,6 +269,22 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    組成長條的懸停說明可用第 2 點的 `PostMessage` 作法擷圖，但 memwarden 要由 Claude 的 PowerShell 工具啟動、視窗在前景
    （標題列是藍色）時才會出現；從 Bash 轉呼叫 `powershell` 啟動時視窗不在前景，懸停說明不顯示。
    PowerShell 函式不要取名 `LP`（是 `Out-Printer` 的別名）。
+   實體分頁地圖：`cargo test pfnmap_scan -- --ignored --nocapture` 在系統管理員終端機實際掃描一次並印出各用途大小、
+   擁有者對應比例與前 10 個程式（一般權限只會失敗在啟動）。視窗驗證用 `scripts\verify-pfnmap.ps1`（一般權限）與
+   `scripts\verify-pfnmap-admin.ps1`（系統管理員 PowerShell，由使用者執行），截圖在 `reports\pfnmap\`。
+   腳本每個畫面各啟動一次 memwarden（用途、三個格子、前兩名程式的單一程式檢視與一個格子），不需要滑鼠：
+   `MEMWARDEN_PFNMAP_VERIFY=open|scan` 讓視窗在啟動時打開（`scan` 再開始掃描）、固定在 (40, 40)、顯示繪製耗時並忽略真正的滑鼠；
+   `MEMWARDEN_PFNMAP_VIEW=program[:N]` 掃描完切到第 N 名程式；`MEMWARDEN_PFNMAP_HOVER=col,row` 讓側欄顯示該格，如同滑鼠停留。
+   驗證模式下 OS 視窗標題結尾是地圖狀態（例如 `[pfnmap scanned program:0 cell:20,30 autoscan:started]`，不翻譯），
+   腳本等到預期狀態才擷圖，逾時就印出看到的標題（可看出環境變數沒傳到、沒有提升權限或掃描錯誤），每個狀態印 OK／FAILED，
+   有失敗時結束代碼 1。`-DryRun` 在一般權限跑完所有狀態（不掃描），用來先驗證腳本流程。
+   注意：`Stop-Process` 後 `Get-Process -Id` 與 `Wait-Process` 立刻視為已結束，但依名稱列舉仍會列出正在關閉的 memwarden
+   一小段時間，所以腳本等到它從名稱清單消失才啟動下一個。
+   腳本開頭與每次啟動都印出「執行中請勿操作或關閉 memwarden 視窗」：使用者關閉地圖視窗會丟棄掃描結果（標題變回 `outline … autoscan:started`，腳本會指出這點），關閉 memwarden 或另外開啟一個則會讓腳本找不到視窗。
+   `verify-pfnmap-admin.ps1` 在新的 PowerShell 程序中執行（同一個工作階段重跑時 `Add-Type` 的型別名稱會衝突）。
+   沒有設定時介面行為不變。原本用 `PostMessage` 送滑鼠移動與點擊，但 Windows 會持續回報真正游標的位置，
+   停留與點擊都會被蓋掉或遺失（第一次系統管理員驗證中，切換檢視、關閉與重新開啟都沒有生效），所以改成這個做法。
+   關閉視窗即丟棄結果、從組成卡重新開啟，這兩個操作已由使用者在實際視窗用滑鼠確認（2026-12-12），腳本不再驗證。
 4. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件
    （`i18n`、`tabs`、`storage`、`runtime`），用本機 HTTP 伺服器開啟 `popup.html` 檢查。
@@ -295,6 +335,32 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
   - 硬體保留 = `GetPhysicallyInstalledSystemMemory` − `phys_total`；部分虛擬機或韌體不回報安裝量，此時不顯示。
   - 工作管理員只能以一般權限對照 PDH 計數器（工作管理員讀同一份資料）；本機的工作管理員以系統管理員身分執行，
     `PrintWindow` 擷到的是白畫面，無法自動擷圖並排比對。
+- 實體分頁地圖（`pfnmap.rs`、`pfnlayout.rs`、`pfngrid.rs`、`pfnview.rs`）：
+  - **全部是未公開介面**：`SystemSuperfetchInformation`（版本 45、magic `kuhC`）、PFN 請求第 1 版、私有來源第 8 版，
+    以及 `SystemExtendedProcessInformation` 的 `UniqueProcessKey`。Microsoft 可以不經公告改變或限制；查詢被拒時顯示
+    「此 Windows 版本不支援（NTSTATUS）」，不會當掉。只在開發機（Windows 11 build 26300，32 GB）驗證過，只支援 x64。
+  - 私有分頁的擁有者鍵值意義會變：舊研究資料中是 EPROCESS 位址，build 26300 上就是 PID。所以保留多種比對方式
+    （程序清單的鍵值、私有來源的鍵值與 EProcess，各取低 48 位元或右移 9 位元，以及 PID 本身），依能解釋的頁數取最好的；
+    對應比例低於 90% 時不顯示各程式，只顯示「無法對應擁有者」。PID 鍵值理論上有 PID 重用的風險，掃描約 2 秒、
+    程序清單在前後各讀一次，實務上影響很小。
+  - 清單 5（公開標頭稱為壞頁清單）實測約 40–55 MB，數量與位置每次掃描都不同、核心回報的壞頁數是 0、`{badmemory}`
+    沒有 badmemorylist、沒有 WHEA 事件，所以判斷**不是壞記憶體**，顯示為「未分類（清單 5）」，說明文字不提「壞」。
+    確切用途無法以公開資料確認（推測是記憶體管理員處理中的暫時狀態或保留給 VBS／hypervisor 的分頁）。
+  - 「核心」包含分頁表、集區、驅動程式鎖定、核心堆疊、AWE、工作階段私有，以及沒有公開名稱的用途（例如 12）。
+    「檔案與共用」是使用中的檔案對應、中繼檔案與可共用（分頁檔對應）分頁；待命清單上的一律算「待命」。
+    已修改清單上的私有分頁算「程式私有」，所以和私有工作集相比會多一點（評估中 AdguardSvc、dwm 較明顯）。
+  - 沒有驗證 SysMain 服務停用時是否還能查詢；失敗時同樣顯示不支援。
+  - **虛擬機執行時，它的記憶體會算在「核心」**，無法可靠分開。12-12 10:37 的系統管理員掃描（debug 版 6.4 秒，當時 Hyper-V
+    虛擬機執行中，vmmem 有 2 個程序）核心 12.68 GB，可行性驗證時約 7.3 GB，核心集區卡片只有 5.6 GB；多出的部分集中在
+    RAM 最上端（約 30.6 GB 起）與 5.5 GB 附近的大片連續區塊，很可能是配置給虛擬機的記憶體。無法分開的原因：PFN 資訊只有
+    程序私有分頁帶擁有者鍵值，其他分頁沒有擁有者；用途欄位（驅動程式鎖定、AWE 等）和一般驅動程式共用（沒有虛擬機時也有約
+    400 MB 驅動程式鎖定）；PFN 資訊也不標示大分頁。以虛擬位址支援的虛擬機（WSL 2、Windows 沙箱等）若記憶體是 `vmmem` 的私有
+    分頁，會正常算成 vmmem 這個程式。所以不另設「虛擬機」類別：掃描時有 `vmmem*` 或 `vmwp.exe` 就在摘要列顯示
+    「虛擬機執行中：它的記憶體會算在核心」，ⓘ 說明與「核心」的說明也寫明。用途檢視的圖例在「核心」下列出各 MMPFNUSE 細目
+    （分頁表、集區、驅動程式鎖定等），可看出多出的部分屬於哪個用途，但仍無法得知屬於哪台虛擬機。
+  - 格數固定 4,096（64×64），32 GB 時每格約 8 MB。更細的格子實測只會變成雜訊（私有分頁平均每段只連續約 1.3 頁）。
+  - 一般權限只能從登錄 `HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory` 讀 RAM 範圍與位址空洞。
+  - 掃描本身約 1.9 秒（評估時），批次緩衝區 1.5 MB；格子與程式統計估計數 MB，關閉視窗即釋放。
 - 有程式透過 UI Automation 讀取 memwarden 的介面時（eframe 的 `accesskit`；例如輔助工具、會讀取其他視窗的 AI
   或翻譯工具），memwarden 的私有記憶體會隨讀取次數增加（實測每 2 秒讀一次約 +3 MB／分），對方結束或釋放後歸還。
   量測自身占用時要確認沒有這類程式（`Get-Process -Id <pid> -Module` 出現 `uiautomationcore.dll` 表示曾被讀取）。

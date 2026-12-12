@@ -20,6 +20,7 @@ use crate::history::{History, Range};
 use crate::i18n::Lang;
 use crate::integration::{self, Integration};
 use crate::pagefile;
+use crate::pfnview::PfnView;
 use crate::priority::Governor;
 use crate::process::Instance;
 use crate::proctree;
@@ -57,6 +58,8 @@ pub struct App {
     browser_switch: BrowserSwitch,
     controls: Controls,
     tree: TreeState,
+    /// The physical page map window and its scan, if open.
+    pfn: PfnView,
 }
 
 /// Which application rows show their process tree, kept across samples.
@@ -235,6 +238,7 @@ impl App {
             },
             controls: Controls::default(),
             tree: TreeState::default(),
+            pfn: PfnView::new(),
         }
     }
 
@@ -371,7 +375,7 @@ fn start_trim(controls: &mut Controls, targets: Vec<AppUsage>) {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         if self.drain_samples() {
             self.update_close();
         }
@@ -405,6 +409,7 @@ impl eframe::App for App {
         }
 
         let mut actions = Vec::new();
+        let mut open_map = false;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG).inner_margin(Margin { left: 20, right: 20, top: 0, bottom: 18 }))
             .show(ui, |ui| {
@@ -413,7 +418,7 @@ impl eframe::App for App {
                     return;
                 };
                 kpi_row(ui, snap);
-                composition_card(ui, &snap.composition);
+                open_map = composition_card(ui, &snap.composition);
                 if snap.sys.commit_pct() >= CRITICAL_PCT {
                     commit_alert(ui, snap);
                 }
@@ -432,6 +437,10 @@ impl eframe::App for App {
         if !actions.is_empty() {
             self.apply(actions);
         }
+        if open_map {
+            self.pfn.open();
+        }
+        self.pfn.show(ui.ctx(), frame.info().cpu_usage);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -726,8 +735,10 @@ fn swatch(ui: &mut Ui, colors: &[Color32]) {
 /// Full-width stacked bar of what physical memory holds, with a legend.
 /// A row of its own rather than part of the physical memory card: that card
 /// is a quarter of the width, too narrow for a dozen labeled segments.
-fn composition_card(ui: &mut Ui, c: &Composition) {
+/// Returns whether the physical page map was asked for.
+fn composition_card(ui: &mut Ui, c: &Composition) -> bool {
     let pct = |bytes: u64| format!("{:.1}", bytes as f64 * 100.0 / c.total.max(1) as f64);
+    let mut open_map = false;
     card(ui, false, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         ui.horizontal(|ui| {
@@ -741,6 +752,11 @@ fn composition_card(ui: &mut Ui, c: &Composition) {
                 .on_hover_cursor(egui::CursorIcon::Help)
                 .on_hover_text(help);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                open_map = ui
+                    .add(egui::Button::new(RichText::new(t!("pfnmap.open")).size(12.0)).small())
+                    .on_hover_text(t!("pfnmap.open_help"))
+                    .clicked();
+                ui.label(RichText::new("·").size(12.0).color(MUTED));
                 if let Some(reserved) = c.reserved.filter(|&r| r > 0) {
                     ui.add(
                         egui::Label::new(
@@ -827,6 +843,7 @@ fn composition_card(ui: &mut Ui, c: &Composition) {
             }
         });
     });
+    open_map
 }
 
 fn sum_part(c: &Composition, part: &Part) -> u64 {

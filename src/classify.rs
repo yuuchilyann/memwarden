@@ -236,6 +236,14 @@ pub fn residents(procs: &[ProcessInfo]) -> Vec<Resident> {
     out
 }
 
+/// The application each process belongs to, by PID, with the same rules as
+/// `group` (executable name, WebView2 under its host). For the physical page
+/// map, which names the owners of private pages.
+pub fn app_names(procs: &[ProcessInfo]) -> HashMap<u32, String> {
+    let by_pid: HashMap<u32, &ProcessInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+    procs.iter().map(|p| (p.pid, owner(p, &by_pid).0.to_owned())).collect()
+}
+
 /// Name of the application a process belongs to; for WebView2 helpers this is
 /// the first non-WebView2 ancestor. The flag tells whether attribution happened.
 fn owner<'a>(p: &'a ProcessInfo, by_pid: &HashMap<u32, &'a ProcessInfo>) -> (&'a str, bool) {
@@ -389,6 +397,22 @@ mod tests {
         assert_eq!(residents[1].category, Category::Security);
         let (apps, denied) = group(&procs);
         assert!(find(&apps, "MsMpEng.exe").is_none() && denied == 1, "the table still leaves unreadable processes out");
+    }
+
+    #[test]
+    fn app_names_follow_the_grouping_rules() {
+        let procs = [
+            proc(10, 1, "ms-teams.exe", 1, 100, false),
+            proc(11, 10, "msedgewebview2.exe", 1, 110, false),
+            proc(12, 11, "msedgewebview2.exe", 1, 120, false),
+            proc(20, 1, "notepad.exe", 1, 500, false),
+            proc(21, 20, "msedgewebview2.exe", 1, 110, false),
+        ];
+        let names = app_names(&procs);
+        assert_eq!(names[&11], "ms-teams.exe");
+        assert_eq!(names[&12], "ms-teams.exe", "through a WebView2 parent");
+        assert_eq!(names[&20], "notepad.exe");
+        assert_eq!(names[&21], "msedgewebview2.exe", "a reused parent PID is not an owner");
     }
 
     #[test]

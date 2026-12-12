@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS, SystemProcessInformation,
+};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{
     CloseHandle, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE, UNICODE_STRING,
@@ -202,33 +204,35 @@ impl Collector {
     /// Every process from `NtQuerySystemInformation`, keyed by PID. Read-only:
     /// no process is opened.
     pub(crate) fn system_list(&mut self) -> Option<HashMap<u32, Listed>> {
-        let mut size = self.list_size.max(256 * 1024);
-        for _ in 0..4 {
-            // u64 elements keep the entries aligned.
-            let mut buf = vec![0u64; size.div_ceil(8)];
-            let mut needed = 0u32;
-            let status = unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessInformation,
-                    buf.as_mut_ptr().cast(),
-                    (buf.len() * 8) as u32,
-                    &mut needed,
-                )
-            };
-            if status == STATUS_INFO_LENGTH_MISMATCH {
-                // Processes may start before the next call; leave some room.
-                size = (needed as usize).max(size) + 64 * 1024;
-                continue;
-            }
-            if status.is_err() {
-                return None;
-            }
-            self.list_size = needed as usize + 64 * 1024;
-            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
-            return Some(parse_process_list(bytes, bytes.as_ptr() as usize));
-        }
-        None
+        read_system_list(SystemProcessInformation, &mut self.list_size)
     }
+}
+
+/// Reads the system process list with `class` (`SystemProcessInformation`,
+/// or `SystemExtendedProcessInformation` whose entries also carry
+/// `UniqueProcessKey`). `size` is the buffer size to start from and is
+/// updated to what the list needed. Read-only: no process is opened.
+pub(crate) fn read_system_list(class: SYSTEM_INFORMATION_CLASS, size: &mut usize) -> Option<HashMap<u32, Listed>> {
+    let mut want = (*size).max(256 * 1024);
+    for _ in 0..4 {
+        // u64 elements keep the entries aligned.
+        let mut buf = vec![0u64; want.div_ceil(8)];
+        let mut needed = 0u32;
+        let status =
+            unsafe { NtQuerySystemInformation(class, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed) };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            // Processes may start before the next call; leave some room.
+            want = (needed as usize).max(want) + 64 * 1024;
+            continue;
+        }
+        if status.is_err() {
+            return None;
+        }
+        *size = needed as usize + 64 * 1024;
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
+        return Some(parse_process_list(bytes, bytes.as_ptr() as usize));
+    }
+    None
 }
 
 /// Unopenable virtual machine process: the only kind filled in from the system list.
@@ -256,6 +260,10 @@ fn fill_from_list(procs: &mut [ProcessInfo], mut listed: HashMap<u32, Listed>) {
 /// One entry of the system process list.
 pub(crate) struct Listed {
     pub name: String,
+    /// `InheritedFromUniqueProcessId`: the PID of the process that started it.
+    pub parent_pid: u32,
+    /// `UniqueProcessKey`; filled in by `SystemExtendedProcessInformation` only.
+    pub unique_key: u64,
     pub session: u32,
     pub stats: ProcStats,
     /// Private working set in bytes.
@@ -286,6 +294,10 @@ mod spi {
     pub const NAME_LEN: usize = offset_of!(Spi, ImageName) + offset_of!(UNICODE_STRING, Length);
     pub const NAME_PTR: usize = offset_of!(Spi, ImageName) + offset_of!(UNICODE_STRING, Buffer);
     pub const PID: usize = offset_of!(Spi, UniqueProcessId);
+    /// InheritedFromUniqueProcessId (`Reserved2`).
+    pub const PARENT: usize = offset_of!(Spi, Reserved2);
+    /// UniqueProcessKey (`Reserved3`), right after HandleCount and SessionId.
+    pub const UNIQUE_KEY: usize = offset_of!(Spi, Reserved3);
     pub const SESSION: usize = offset_of!(Spi, SessionId);
     pub const WORKING_SET: usize = offset_of!(Spi, WorkingSetSize);
     /// Commit charge, the same figure as `PrivateUsage` from `GetProcessMemoryInfo`.
@@ -354,7 +366,9 @@ fn parse_entry(buf: &[u8], entry: &[u8], base: usize) -> Option<(u32, Listed)> {
         listed: true,
     };
     let private_ws = u64_at(entry, spi::PRIVATE_WS)?;
-    Some((pid, Listed { name, session: u32_at(entry, spi::SESSION)?, stats, private_ws }))
+    let parent_pid = u32::try_from(usize_at(entry, spi::PARENT)?).unwrap_or(0);
+    let unique_key = usize_at(entry, spi::UNIQUE_KEY)? as u64;
+    Some((pid, Listed { name, parent_pid, unique_key, session: u32_at(entry, spi::SESSION)?, stats, private_ws }))
 }
 
 fn ticks(t: FILETIME) -> u64 {
@@ -439,6 +453,8 @@ mod tests {
             put(&mut buf, at + spi::PRIVATE, &e.private.to_ne_bytes());
             put(&mut buf, at + spi::WORKING_SET, &e.working_set.to_ne_bytes());
             put(&mut buf, at + spi::PRIVATE_WS, &e.private_ws.to_ne_bytes());
+            put(&mut buf, at + spi::PARENT, &(e.pid / 2).to_ne_bytes());
+            put(&mut buf, at + spi::UNIQUE_KEY, &(e.pid + 0x100).to_ne_bytes());
             for (i, n) in [1u64, 2, 3, 10, 20, 30].iter().enumerate() {
                 put(&mut buf, at + spi::IO_BYTES - 24 + i * 8, &n.to_ne_bytes());
             }
@@ -474,6 +490,7 @@ mod tests {
         assert_eq!(vm.stats.private, 900 << 20);
         assert_eq!(vm.stats.working_set, 40 << 20);
         assert_eq!(vm.private_ws, 30 << 20);
+        assert_eq!((vm.parent_pid, vm.unique_key), (36912 / 2, 36912 + 0x100));
         assert_eq!(vm.stats.io_bytes, 60, "transfer counts only, not operation counts");
         assert!(vm.stats.listed);
         assert!(!vm.stats.chromium_child);
@@ -510,7 +527,7 @@ mod tests {
             chromium_child: false,
             listed: true,
         };
-        Listed { name: name.into(), session: 0, stats, private_ws: private / 2 }
+        Listed { name: name.into(), parent_pid: 0, unique_key: 0, session: 0, stats, private_ws: private / 2 }
     }
 
     #[test]

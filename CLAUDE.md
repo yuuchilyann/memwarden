@@ -8,6 +8,8 @@ Key rules (details in HANDOFF.md):
   `bridge.rs` only forwards user-triggered tab discard requests to the browser extension.
   `close.rs` only posts `WM_CLOSE` to an app's top-level windows after the user confirms that one app; never terminate processes.
   Only `integration.rs` writes the registry (two HKCU Native Messaging keys), only when the user toggles it.
+  Only `pfnmap.rs` may enable a privilege (SeProfileSingleProcessPrivilege, on memwarden's own token, restored afterwards)
+  and use the undocumented Superfetch queries, read-only, only when the user presses Scan; results stay in memory.
   Open processes through `process::open_instance` (checks PID + start time); elsewhere use `PROCESS_QUERY_LIMITED_INFORMATION` only.
 - Every user-visible string goes into all four `locales/*.yml` files.
 - Never display, log or persist process command lines.

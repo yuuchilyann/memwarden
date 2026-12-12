@@ -17,7 +17,7 @@ use windows::Win32::System::ProcessStatus::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_ACCESS_RIGHTS,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
@@ -58,6 +58,14 @@ pub fn open_instance(inst: Instance, access: PROCESS_ACCESS_RIGHTS) -> Option<Ow
     let (mut c, mut e, mut k, mut u) = Default::default();
     unsafe { GetProcessTimes(process.raw(), &mut c, &mut e, &mut k, &mut u) }.ok()?;
     (ticks(c) == created).then_some(process)
+}
+
+/// memwarden's own process instance (PID and start time).
+pub fn current_instance() -> Option<Instance> {
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // The pseudo handle of the current process needs no closing.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.ok()?;
+    Some((std::process::id(), ticks(c)))
 }
 
 /// Whether the instance is still running. An exited process can still be

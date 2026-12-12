@@ -17,6 +17,7 @@ mod bridge;
 mod classify;
 mod close;
 mod composition;
+mod elevate;
 mod growth;
 mod history;
 mod i18n;
@@ -35,6 +36,14 @@ mod theme;
 mod trim;
 
 fn main() -> eframe::Result {
+    // Started by "restart as administrator": wait until the old instance has
+    // exited, so it has restored priorities, saved settings and released the
+    // browser pipe before this one starts. Other arguments are ignored.
+    if let Some(prev) = elevate::parse_after(std::env::args_os().skip(1))
+        && elevate::wait_for_exit(prev, elevate::WAIT) == elevate::Waited::TimedOut
+    {
+        eprintln!("memwarden: the previous instance (PID {}) is still running after {} s; starting anyway", prev.0, elevate::WAIT.as_secs());
+    }
     // The same picture as the executable's icon (embedded by build.rs).
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).expect("icon is a valid PNG");
     let options = eframe::NativeOptions {

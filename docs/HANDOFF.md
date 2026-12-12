@@ -129,6 +129,21 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
 
 實體分頁地圖的結果（`PfnMap`）只放在 `PfnView` 裡，關閉視窗或結束時丟棄，不寫檔、不記錄。
 
+```
+舊的 memwarden（一般權限）                         新的 memwarden（系統管理員）
+  PfnView「以系統管理員身分重新啟動…」／           main()：elevate::parse_after(參數)
+  apps_card 同名小按鈕 → ElevateDialog（Modal）       → wait_for_exit(舊實例, 10 秒)
+  按「重新啟動」→ Relaunch（背景執行緒）                 系統程序清單確認 PID + 啟動時間 + 映像名稱
+    ShellExecuteExW("runas", 自己的 exe,                 open_instance(SYNCHRONIZE) → WaitForSingleObject
+                    "--after <pid>:<start>")             （打不開就每 100 ms 看程序清單）
+    UAC「否」→ ERROR_CANCELLED → 對話框顯示已取消     → 逾時只印一行警告，照常開啟
+    成功 → ViewportCommand::Close                    → eframe::run_native（storage 讀回語言、圖表範圍）
+      → on_exit 還原優先權、save 寫入設定 → 結束
+```
+
+不交接任何狀態：歷史圖、成長追蹤、閒置計時只在記憶體中，重新開始累積。新實例等舊實例結束才建立視窗，
+所以 eframe 設定已寫入、bridge 的 pipe 已釋放（同時有兩個 memwarden 時第二個不顯示，見第 7 節）。
+
 | 檔案 | 職責 |
 |---|---|
 | `src/main.rs` | 進入點、視窗設定、`rust_i18n::i18n!` 巨集 |
@@ -143,6 +158,7 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
 | `src/pfngrid.rs` | 實體分頁地圖的純邏輯：分頁歸類（六類用途 + 未讀取 + 位址空洞）、分批併入 64×64 格（每格各用途頁數與各程式頁數）、擁有者鍵值比對（多種方式計分取最好，`MIN_COVERAGE` 90%）、依程式名稱合併、單一程式的分布與固定色階 |
 | `src/pfnmap.rs` | 實體分頁地圖的掃描（唯讀，背景執行緒）：唯一啟用 `SeProfileSingleProcessPrivilege`（自己的 token，只在掃描期間）與使用 Superfetch 查詢的模組；登錄 RAM 範圍（一般權限）；是否以系統管理員執行 |
 | `src/pfnview.rs` | 實體分頁地圖視窗（egui `Window`）：一般權限畫登錄輪廓；掃描按鈕與進度；用途／單一程式兩種檢視；滑鼠停留顯示位址與前 5 名；`MEMWARDEN_PFNMAP_VERIFY` 只供驗證腳本使用 |
+| `src/elevate.rs` | 以系統管理員身分重新啟動：唯一會啟動程式的模組（只有 memwarden 自己的執行檔、`runas`、使用者在對話框確認後）；`--after <pid>:<start>` 參數解析（未知參數忽略、格式錯誤不採用）；新實例啟動時等待舊實例結束（只等同一映像名稱的那個實例，逾時照常開啟）；UAC 取消與其他錯誤回報給對話框 |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
 | `src/trim.rs` | 修剪長時間閒置程式的工作集，在背景執行緒進行並回報實際移出量（M5） |
@@ -196,6 +212,11 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
   token 啟用，掃描結束就還原成原本的狀態。它也是唯一使用未公開 `SystemSuperfetchInformation` 的模組，只用三個查詢類別
   （記憶體範圍、PFN 查詢、私有來源）；不呼叫 `NtSetSystemInformation` 或任何記憶體清單命令、不開啟其他程序、不啟用
   `SeDebugPrivilege`。擁有者只用系統程序清單（掃描前後各讀一次，只有映像檔名稱）與私有來源比對，不讀命令列。
+  `elevate.rs` 是唯一啟動程式的模組：只在使用者於「以系統管理員身分重新啟動」對話框按「重新啟動」後，以 `ShellExecuteExW`
+  的 `runas` 啟動 memwarden 自己的執行檔（`current_exe`），只傳 `--after <pid>:<start>`（自己的 PID 與啟動時間），
+  不啟動其他程式、不讀其他程序的命令列、不轉交環境變數。新實例只等待同一映像名稱且 PID + 啟動時間相符的舊實例，
+  經 `process::open_instance` 以 `SYNCHRONIZE` 開啟（打不開時改看系統程序清單），最多 10 秒。
+  成功後舊實例以 `ViewportCommand::Close` 走正常結束流程（`on_exit` 還原降低的優先權、`save` 寫入設定），不直接 `process::exit`。
 - **i18n**：使用者看得到的字串一律加入四個 `locales/*.yml`，用 `t!("key", name = value)`。
   鍵名用「區塊.項目」（例如 `kpi.commit.title`）。
   翻譯在編譯期內嵌，**只改 `.yml` 不會觸發重新編譯**，介面會顯示鍵名；改完先 `touch src/main.rs`
@@ -236,14 +257,16 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 99 項 + host 10 項），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 107 項 + host 10 項），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
    純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
    `composition.rs` 前 N 名加「其他」、負餘數夾成 0、總和等於總量、無計數器時的合併段、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
    `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定、
    `pfnlayout.rs` Superfetch 結構與登錄 `CM_RESOURCE_LIST`（本機實際值）、`pfngrid.rs` 分頁歸類、格子彙總、擁有者比對、色階、
-   `pfnview.rs` 數字格式與 4,096 格的 Mesh 建立耗時。`pfnmap.rs` 的一般測試只讀登錄並確認一般權限下拒絕掃描。
+   `pfnview.rs` 數字格式與 4,096 格的 Mesh 建立耗時、`elevate.rs` 的 `--after` 解析與輪詢等待（逾時、結束、清單讀不到）。
+   `elevate.rs` 的等待測試以測試執行檔自己再啟動一次當作「舊實例」（同一映像名稱，`MEMWARDEN_TEST_ELEVATE_SLEEP` 讓它睡 30 秒），
+   確認逾時、結束後立即返回、不等自己、不等其他映像（`cmd.exe`）的程序。`pfnmap.rs` 的一般測試只讀登錄並確認一般權限下拒絕掃描。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
    `close.rs`（以 PowerShell 開一個縮小的 WinForms 視窗再送 `WM_CLOSE`，測試期間工作列會短暫出現它），
    `integration.rs`（暫時的 `HKCU\Software\memwarden-test-*` 機碼）。
@@ -285,6 +308,11 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    沒有設定時介面行為不變。原本用 `PostMessage` 送滑鼠移動與點擊，但 Windows 會持續回報真正游標的位置，
    停留與點擊都會被蓋掉或遺失（第一次系統管理員驗證中，切換檢視、關閉與重新開啟都沒有生效），所以改成這個做法。
    關閉視窗即丟棄結果、從組成卡重新開啟，這兩個操作已由使用者在實際視窗用滑鼠確認（2026-12-12），腳本不再驗證。
+   以系統管理員身分重新啟動：`MEMWARDEN_ELEVATE_VERIFY=confirm` 讓確認對話框在啟動時打開，`cancelled`／`failed` 再顯示
+   UAC 取消或錯誤（範例文字）的結果，可以不點擊、不出現 UAC 就擷圖（截圖在 `reports\elevate\`）；沒有設定時介面行為不變。
+   分頁地圖視窗裡的按鈕可加 `MEMWARDEN_PFNMAP_VERIFY=open` 擷圖。以 `PostMessage` 點擊按鈕在這裡同樣沒有生效（真正游標優先），
+   所以按鈕到對話框、UAC 的「否」與「是」、新實例以系統管理員身分出現並可掃描，都要由使用者在實際視窗確認
+   （Claude 不能替使用者按 UAC）。
 4. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件
    （`i18n`、`tabs`、`storage`、`runtime`），用本機 HTTP 伺服器開啟 `popup.html` 檢查。
@@ -372,6 +400,12 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 - 閒置門檻（30 秒平均、單核心 5%、512 KB/s、5 分鐘）是依開發機實測訂的經驗值，常數在 `activity.rs` 開頭。
 - 同時開兩個 memwarden 時，只有第一個能建立 pipe，第二個不顯示分頁資訊。
 - 以系統管理員身分執行 memwarden 時，一般權限的 host 能否連上尚未實測。
+- 以系統管理員身分重新啟動（`elevate.rs`）：
+  - 歷史圖、持續成長追蹤（重新累積需 2 小時以上）、閒置計時都會清空，只有語言與圖表範圍經 eframe storage 保留。刻意不做跨程序交接（不寫檔）。
+  - 如果目前帳戶不是系統管理員，UAC 會要求另一個系統管理員帳戶的密碼，新的 memwarden 以那個帳戶執行：
+    設定（`%APPDATA%`）與「瀏覽器整合」（HKCU）都是那個帳戶的，語言與圖表範圍不會沿用。新實例可能打不開舊實例，此時改看系統程序清單等待。
+  - 舊實例 10 秒內沒有結束時，新實例照常開啟（偵錯版在主控台印一行警告，發佈版沒有主控台），此時新視窗可能不顯示（見第 7 節）。
+  - 從 Claude desktop app 等 MSIX 套件啟動的 memwarden（第 3 節的登錄與 `%LOCALAPPDATA%` 虛擬化），重新啟動後的實例是否仍在同一個套件環境中，沒有實測。
 - 關閉建議：只剩系統匣圖示的程式（LINE 等）無法由 memwarden 關閉，只能提示；檔案同步程式
   （`close::KEEP_RUNNING`）不列入建議。按 X 只是縮到系統匣的程式，關閉後會顯示「仍在背景執行」。
 - 執行檔沒有程式碼簽章，第一次執行會出現 SmartScreen 警告（README 有說明）。

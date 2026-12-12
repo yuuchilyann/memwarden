@@ -148,6 +148,8 @@ pub struct PfnView {
     program: u32,
     mesh: Option<(MeshKey, Arc<Mesh>)>,
     timing: Timing,
+    /// Set when the user pressed "Restart as administrator…"; taken by `show`.
+    elevate_requested: bool,
 }
 
 impl PfnView {
@@ -175,6 +177,7 @@ impl PfnView {
             program: 0,
             mesh: None,
             timing: Timing::default(),
+            elevate_requested: false,
         }
     }
 
@@ -219,7 +222,9 @@ impl PfnView {
 
     /// Draws the window when open. `frame_cpu` is eframe's CPU time of the
     /// last frame, shown with the draw timings in verification mode.
-    pub fn show(&mut self, ctx: &egui::Context, frame_cpu: Option<f32>) {
+    /// Returns whether the user asked to restart memwarden as administrator
+    /// (the caller asks for confirmation first).
+    pub fn show(&mut self, ctx: &egui::Context, frame_cpu: Option<f32>) -> bool {
         // A scan that finishes after the window was closed is dropped.
         if let Some(done) = self.running.as_ref().and_then(Running::poll) {
             self.running = None;
@@ -236,7 +241,7 @@ impl PfnView {
             }
         }
         if !self.open {
-            return;
+            return false;
         }
         if self.ranges.is_none() {
             let ranges = pfnmap::registry_ranges();
@@ -279,6 +284,7 @@ impl PfnView {
             self.open = false;
             self.discard();
         }
+        std::mem::take(&mut self.elevate_requested)
     }
 
     /// Verification: what the window shows now, for the window title.
@@ -311,6 +317,9 @@ impl PfnView {
                 .on_disabled_hover_text(if elevated { t!("pfnmap.scanning") } else { t!("pfnmap.scan_disabled") });
             if button.clicked() {
                 self.start_scan(ui.ctx());
+            }
+            if !elevated && ui.button(t!("elevate.button")).on_hover_text(t!("elevate.button_help")).clicked() {
+                self.elevate_requested = true;
             }
             if let Some(r) = &self.running {
                 ui.add(egui::ProgressBar::new(r.progress.fraction()).desired_width(220.0).show_percentage());

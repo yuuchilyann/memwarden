@@ -10,6 +10,9 @@ Key rules (details in HANDOFF.md):
   Only `integration.rs` writes the registry (two HKCU Native Messaging keys), only when the user toggles it.
   Only `pfnmap.rs` may enable a privilege (SeProfileSingleProcessPrivilege, on memwarden's own token, restored afterwards)
   and use the undocumented Superfetch queries, read-only, only when the user presses Scan; results stay in memory.
+  Only `elevate.rs` may start a program: memwarden's own executable with `runas`, only after the user confirms
+  in the restart dialog, passing only `--after <pid>:<start>`; it starts nothing else. At startup it waits (with a
+  timeout) only for that previous memwarden instance, opened with `SYNCHRONIZE` through `process::open_instance`.
   Open processes through `process::open_instance` (checks PID + start time); elsewhere use `PROCESS_QUERY_LIMITED_INFORMATION` only.
 - Every user-visible string goes into all four `locales/*.yml` files.
 - Never display, log or persist process command lines.

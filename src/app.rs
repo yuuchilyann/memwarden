@@ -15,11 +15,13 @@ use crate::bridge::{Bridge, BrowserTabs, Discard};
 use crate::classify::{self, AppUsage, Category, ProcDetail};
 use crate::close::{self, Closing, Outcome, Refusal};
 use crate::composition::{Composition, Part};
+use crate::elevate::{Failure, Relaunch};
 use crate::growth::{self, Growth};
 use crate::history::{History, Range};
 use crate::i18n::Lang;
 use crate::integration::{self, Integration};
 use crate::pagefile;
+use crate::pfnmap;
 use crate::pfnview::PfnView;
 use crate::priority::Governor;
 use crate::process::Instance;
@@ -60,6 +62,123 @@ pub struct App {
     tree: TreeState,
     /// The physical page map window and its scan, if open.
     pfn: PfnView,
+    /// "Restart as administrator": confirmation and the UAC prompt's outcome.
+    elevate: ElevateDialog,
+}
+
+/// Verification only: `MEMWARDEN_ELEVATE_VERIFY=confirm` opens the restart
+/// dialog at start; `cancelled` or `failed` also shows that outcome, so the
+/// screenshots need no click and no UAC prompt. Unset, nothing changes.
+const ELEVATE_VERIFY_ENV: &str = "MEMWARDEN_ELEVATE_VERIFY";
+
+/// Restarting memwarden as administrator (`elevate.rs`), asked from the page
+/// map window or the applications card. Nothing starts before the user
+/// presses Restart in the dialog.
+#[derive(Default)]
+struct ElevateDialog {
+    open: bool,
+    /// Waiting for the UAC prompt to be answered.
+    running: Option<Relaunch>,
+    /// Why the last attempt did not restart (UAC cancelled or an error).
+    outcome: Option<Failure>,
+    /// The new instance was started; this one is closing.
+    started: bool,
+}
+
+impl ElevateDialog {
+    fn new() -> Self {
+        let verify = std::env::var(ELEVATE_VERIFY_ENV).ok().map(|v| v.trim().to_ascii_lowercase());
+        let outcome = match verify.as_deref() {
+            Some("cancelled") => Some(Failure::Cancelled),
+            // The text Windows gives for ERROR_FILE_NOT_FOUND, as an example.
+            Some("failed") => Some(Failure::Error("The system cannot find the file specified. (0x80070002)".into())),
+            _ => None,
+        };
+        let open = matches!(verify.as_deref(), Some("confirm" | "cancelled" | "failed"));
+        Self { open, outcome, ..Self::default() }
+    }
+
+    fn request(&mut self) {
+        if self.running.is_none() && !self.started {
+            self.open = true;
+            self.outcome = None;
+        }
+    }
+
+    /// After the new instance started, closes this one the normal way, so
+    /// `on_exit` restores lowered priorities and `save` keeps the settings.
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(done) = self.running.as_ref().and_then(Relaunch::poll) else { return };
+        self.running = None;
+        match done {
+            Ok(()) => {
+                self.started = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(failure) => self.outcome = Some(failure),
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
+        if !self.open {
+            return;
+        }
+        let busy = self.running.is_some() || self.started;
+        let mut restart = false;
+        let mut close = false;
+        let frame = Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::unique("elevate")).frame(frame).backdrop_color(Color32::from_black_alpha(160));
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(t!("elevate.title")).size(16.0).strong());
+            ui.add_space(2.0);
+            for key in ["elevate.uac", "elevate.restart", "elevate.lost", "elevate.priority", "elevate.extension"] {
+                // Wrapped lines stay indented under the text, not the bullet.
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("•").color(MUTED));
+                    ui.add(egui::Label::new(t!(key)).wrap());
+                });
+            }
+            if self.running.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(t!("elevate.waiting")).color(MUTED));
+                });
+            } else if self.started {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(t!("elevate.closing")).color(MUTED));
+                });
+            }
+            match &self.outcome {
+                Some(Failure::Cancelled) => {
+                    ui.label(RichText::new(t!("elevate.cancelled")).color(AMBER));
+                }
+                Some(Failure::Error(reason)) => {
+                    ui.label(RichText::new(t!("elevate.failed", reason = reason)).color(RED));
+                }
+                None => {}
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                restart = ui.add_enabled(!busy, egui::Button::new(t!("elevate.confirm_yes"))).clicked();
+                let label = if self.outcome.is_some() { t!("elevate.close") } else { t!("elevate.cancel") };
+                close = ui.add_enabled(!busy, egui::Button::new(label)).clicked();
+            });
+        });
+        if restart {
+            self.outcome = None;
+            self.running = Some(Relaunch::start(ctx));
+        } else if close || (response.should_close() && !busy) {
+            self.open = false;
+            self.outcome = None;
+        }
+    }
 }
 
 /// Which application rows show their process tree, kept across samples.
@@ -164,6 +283,8 @@ enum Action {
     TrimLongIdle,
     DiscardTabs(Instance),
     Close(String),
+    /// Ask to restart memwarden as administrator (opens the confirmation).
+    Elevate,
 }
 
 fn lock(governor: &Mutex<Governor>) -> MutexGuard<'_, Governor> {
@@ -239,6 +360,7 @@ impl App {
             controls: Controls::default(),
             tree: TreeState::default(),
             pfn: PfnView::new(),
+            elevate: ElevateDialog::new(),
         }
     }
 
@@ -321,6 +443,7 @@ impl App {
                         self.controls.last_discard = Some(DiscardRun { browser, before, change: None });
                     }
                 }
+                Action::Elevate => self.elevate.request(),
                 Action::Close(name) => {
                     if self.controls.closing.is_none()
                         && let Some(app) = snap
@@ -440,7 +563,11 @@ impl eframe::App for App {
         if open_map {
             self.pfn.open();
         }
-        self.pfn.show(ui.ctx(), frame.info().cpu_usage);
+        if self.pfn.show(ui.ctx(), frame.info().cpu_usage) {
+            self.elevate.request();
+        }
+        self.elevate.poll(ui.ctx());
+        self.elevate.show(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1039,6 +1166,12 @@ fn apps_card(
             }
             if snap.denied > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Right to left: the restart link ends the line.
+                    if !pfnmap::is_elevated()
+                        && ui.small_button(t!("elevate.button")).on_hover_text(t!("elevate.button_help")).clicked()
+                    {
+                        actions.push(Action::Elevate);
+                    }
                     ui.label(RichText::new(t!("apps.unreadable", count = snap.denied)).size(12.0).color(MUTED));
                 });
             }

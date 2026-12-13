@@ -105,6 +105,8 @@ sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
     pooltag::Reader::read()       │
     → pooltag::Tracker::update   ─┘  （前 30 名 ∪ 成長前 10 名，Arc 共用到下次讀取）
   system::uptime()（GetTickCount64）
+  journal::Record::build（每次取樣，放進 Snapshot.record）
+  Feed::offer：保存紀錄開啟且到期時 ──mpsc──▶ journal 執行緒 append（%LOCALAPPDATA%\memwarden\journal）
 ```
 
 ```
@@ -147,6 +149,24 @@ UI 執行緒                                   driverscan 執行緒（使用者�
 `Snapshot.uptime` 是開機後時間（`GetTickCount64`）。驅動程式掃描的結果（`DriverScan`）只放在 `PoolView` 裡，關閉視窗即丟棄。
 
 ```
+sampler 執行緒（每 2 秒）                     journal 執行緒（啟動時建立，只處理佇列）
+  Record::build(Stamp::now(), sys, lists,      Job::Write → append(當天 .jsonl) → clean(30 天前)
+    apps, residents, pool, uptime)            Job::DeleteAll → delete_all(.jsonl) → generation + 1
+  Feed::offer：開啟時立即一筆（start），  ─▶   結果寫進 Status（筆數、最後時間、錯誤）
+    之後每 5 分鐘（interval）                  
+UI 執行緒                                    journal-read 執行緒（開啟視窗或重新讀取時）
+  標題列「保存紀錄」→ Journal::set_enabled      load_index：每行只解析開頭欄位 → Index
+  「紀錄與比較…」→ JournalView                ─▶ group_boots → default_selection
+      選一筆 → read_record（只讀那一行）
+      compare(當時, Snapshot.record) 
+  on_exit → Journal::finish（exit，最多等 2 秒）
+```
+
+紀錄由 sampler 執行緒產生，不靠 UI 繪製：視窗縮到最小時 eframe 可能不呼叫 `ui()`，但紀錄照常寫入。
+比較的「現在」是最新一次取樣的 `Snapshot.record`（同一個建立函式），所以兩邊的欄位與前幾名規則一致。
+清單只保留每筆的時間、開機時間、種類與所在行號，選到某一筆才重新讀那一行，一個月約 9 千筆不會整份留在記憶體。
+
+```
 舊的 memwarden（一般權限）                         新的 memwarden（系統管理員）
   PfnView「以系統管理員身分重新啟動…」／           main()：elevate::parse_after(參數)
   apps_card 同名小按鈕 → ElevateDialog（Modal）       → wait_for_exit(舊實例, 10 秒)
@@ -165,7 +185,7 @@ UI 執行緒                                   driverscan 執行緒（使用者�
 |---|---|
 | `src/main.rs` | 進入點、視窗設定、`rust_i18n::i18n!` 巨集 |
 | `src/app.rs` | 儀表板 UI 與狀態（歷史資料、篩選、語言、程序樹展開狀態、各種操作的確認與結果） |
-| `src/sampler.rs` | 背景取樣執行緒，避免列舉程序時卡住 UI |
+| `src/sampler.rs` | 背景取樣執行緒，避免列舉程序時卡住 UI；每次取樣建立一筆 `journal::Record` 放進 `Snapshot`，到期時交給 journal 執行緒 |
 | `src/system.rs` | 系統層級：`GlobalMemoryStatusEx`、`GetPerformanceInfo`、安裝的 RAM（`GetPhysicallyInstalledSystemMemory`）；`PageCounters` 以 PDH 讀已修改／待命／可用分頁清單與常駐分頁集區（英文計數器路徑，一般權限可讀，查詢在 sampler 執行緒開一次） |
 | `src/composition.rs` | 記憶體組成長條的分段計算（純邏輯）：前 8 個程式的私有工作集、其他程式、核心、共用與其他（餘數）、已修改、待命、可用；硬體保留 |
 | `src/process.rs` | 程序層級原始資料：Toolhelp 列舉、記憶體、CPU 時間、I/O、Session、Chromium `--type=` 偵測、前景程序；每次取樣讀一次 `NtQuerySystemInformation(SystemProcessInformation)` 的系統程序清單：所有程序的私有工作集（`ProcessInfo::private_ws`），以及打不開的虛擬機程序的數字（`parse_process_list` 為純邏輯，`ProcStats::listed` 標示來源） |
@@ -178,6 +198,8 @@ UI 執行緒                                   driverscan 執行緒（使用者�
 | `src/elevate.rs` | 以系統管理員身分重新啟動：唯一會啟動程式的模組（只有 memwarden 自己的執行檔、`runas`、使用者在對話框確認後）；`--after <pid>:<start>` 參數解析（未知參數忽略、格式錯誤不採用）；新實例啟動時等待舊實例結束（只等同一映像名稱的那個實例，逾時照常開啟）；UAC 取消與其他錯誤回報給對話框 |
 | `src/pooltag.rs` | 核心集區依 pool tag（唯讀）：`NtQuerySystemInformation(SystemPoolTagInformation = 22)`（一般權限，緩衝區不足依回傳長度重試）、x64 結構解析（純函式）、每個 tag 自 memwarden 第一次看到後的變化與每小時速率（滿 30 分鐘才有）、前 30 名 ∪ 成長前 10 名；`Tag` 以文字序列化 |
 | `src/driverscan.rs` | 找出 pool tag 的可能來源（唯讀，背景執行緒，使用者按下才執行，同時只有一個）：讀 `%SystemRoot%\System32\drivers\*.sys`（不遞迴）比對位元組、`GetFileVersionInfoW`／`VerQueryValueW` 讀公司與描述；每個 tag 最多 3 個檔名（其他公司優先）、總數、是否全是 Microsoft |
+| `src/journal.rs` | 記憶體紀錄（M11）：唯一寫紀錄檔的模組。紀錄格式第 1 版（`Record`，只有數字、程式名稱與類別、pool tag）、本機時間與開機時間（`GetLocalTime`／`GetSystemTime` 算 UTC 位移，日期換算為純函式）、`append`（換行修補）、`clean`（只刪 `YYYY-MM-DD.jsonl` 且 30 天以上）、`delete_all`（資料夾內 `.jsonl`）、`load_index`（壞行略過並計數）、`group_boots`、`default_selection`、差異與摘要；`Journal`（開關與寫入執行緒）、`Feed`（sampler 端的到期判定）；`MEMWARDEN_JOURNAL_DIR` 只供驗證使用 |
+| `src/journalview.rs` | 「紀錄與比較」視窗（egui `Window`）：狀態列、依開機分組的清單（新的在上，記錄清單用 `show_rows`）、當時／現在／差異的摘要一行與四個區段（系統、核心集區、程式、pool tag）、刪除全部紀錄的確認（`Modal`）；`MEMWARDEN_JOURNAL_VERIFY` 只供驗證截圖使用 |
 | `src/poolview.rs` | 「核心集區依驅動程式」視窗（egui `Window`）：摘要（開機後時間、非分頁／分頁合計、tag 數、觀察時間）、依合計／依成長排序、掃描按鈕與進度、表格與 ⓘ 說明；`MEMWARDEN_POOLTAG_VERIFY` 只供驗證截圖使用 |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
@@ -241,6 +263,9 @@ UI 執行緒                                   driverscan 執行緒（使用者�
   `driverscan.rs` 只在使用者按「找出可能來源」後，在背景執行緒以一般檔案讀取開啟 `System32\drivers` 裡的 `.sys` 檔，
   並以 `GetFileVersionInfoW`（以資料方式對應檔案）讀版本資源。兩者都不載入、卸載、修改任何驅動程式或服務，不開啟其他程序，
   不需要也不要求系統管理員；memwarden 無法釋放核心集區，介面只指出可能來源。
+  `journal.rs` 是唯一寫紀錄檔的模組：只在使用者勾選「保存紀錄」（預設關閉，存在 eframe storage 的 `journal` 鍵）後，
+  在自己的執行緒把紀錄附加到 `%LOCALAPPDATA%\memwarden\journal\YYYY-MM-DD.jsonl`，寫入時只刪除同一資料夾中 30 天以上的
+  `YYYY-MM-DD.jsonl`；「刪除全部紀錄…」經確認後刪除資料夾內的 `.jsonl`（資料夾空了就一併刪除）。不讀寫其他位置的檔案。
 - **i18n**：使用者看得到的字串一律加入四個 `locales/*.yml`，用 `t!("key", name = value)`。
   鍵名用「區塊.項目」（例如 `kpi.commit.title`）。
   翻譯在編譯期內嵌，**只改 `.yml` 不會觸發重新編譯**，介面會顯示鍵名；改完先 `touch src/main.rs`
@@ -256,12 +281,19 @@ UI 執行緒                                   driverscan 執行緒（使用者�
     其他模組與 host 都不寫登錄。
   - 實體分頁地圖的掃描結果只在記憶體中，關閉視窗或結束時丟棄，不寫檔、不記錄；程序名稱只顯示在畫面上。
   - pool tag 的起始值與驅動程式掃描結果同樣只在記憶體中（掃描結果關閉視窗即丟棄），不寫檔、不記錄。
-  - 本機只寫入三個檔案：UI 設定（`%APPDATA%\memwarden`，由 eframe 管理）、啟用瀏覽器整合時的
-    host 資訊清單（`%LOCALAPPDATA%\memwarden\com.memwarden.host.json`），與還原紀錄檔
-    （`%LOCALAPPDATA%\memwarden\lowered-priorities.txt`，只有數字，沒有降低任何程式時會刪除）。
+  - 本機只寫入四類檔案：UI 設定（`%APPDATA%\memwarden`，由 eframe 管理）、啟用瀏覽器整合時的
+    host 資訊清單（`%LOCALAPPDATA%\memwarden\com.memwarden.host.json`）、還原紀錄檔
+    （`%LOCALAPPDATA%\memwarden\lowered-priorities.txt`，只有數字，沒有降低任何程式時會刪除），
+    以及使用者勾選「保存紀錄」時的記憶體紀錄（`%LOCALAPPDATA%\memwarden\journal\YYYY-MM-DD.jsonl`，每天一檔、保留 30 天）。
+  - 記憶體紀錄是 memwarden 唯一保存程式名稱的地方，所以預設關閉、取消勾選即停止寫入、可一鍵刪除。每筆只有：版本、種類
+    （start／interval／exit）、時間與開機時間（UTC 秒數與本機時間文字）、開機後秒數、實體總量／可用、Commit／上限、
+    分頁集區（總量與常駐）／非分頁集區、待命／已修改／空閒、Memory Compression 私有工作集、所有程式私有工作集合計、
+    前 15 名程式（執行檔名稱、類別代碼、私有記憶體、私有工作集）、前 20 名 pool tag（tag、分頁、非分頁）。
+    **不寫**命令列、PID、啟動時間、視窗標題、分頁網址與標題、使用者名稱或路徑（程式名稱若含路徑分隔字元只留最後一段）；
+    `journal.rs` 的 `builds_records_without_identifying_details` 測試檢查允許的欄位。一筆約 2.7 KB（本機實測），一天約 290 筆、約 0.8 MB。
 - **平台程式碼**：Windows API 呼叫集中在 `system.rs`、`process.rs`（及 M3 新增模組）與 `host/src/`，UI 不直接呼叫 Win32。
 - **字型**：不打包字型檔，執行時讀取 `C:\Windows\Fonts`。
-- **自身占用**：新增功能後用發佈版量測 memwarden 的私有記憶體，目標 < 160 MB。
+- **自身占用**：新增功能後用發佈版量測 memwarden 的私有記憶體，目標 < 160 MB（2026-12-13 M11：關閉 136.3 MB、開啟 136.7 MB、開啟並開著紀錄視窗 137.3 MB，各啟動 75 秒）。
 
 ## 6. egui 0.37 API 注意事項
 
@@ -282,7 +314,7 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 122 項 + host 10 項，另有 6 項 `#[ignore]` 實機診斷），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 130 項 + host 10 項，另有 6 項 `#[ignore]` 實機診斷），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
    純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
@@ -293,6 +325,9 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    `pooltag.rs` 合成位元組解析（多筆、空清單、長度不足與溢位的筆數）、tag 文字往返與序列化、變化與速率（30 分鐘門檻）、前 N 名聯集、
    `driverscan.rs` 跨 1 MB 區塊邊界的比對、暫存目錄假 .sys 檔（多 tag、上限 3 個、不讀子資料夾與其他副檔名、無版本資源）、
    「Windows 元件」判定與排序、實際讀 `ntfs.sys` 的版本資源，`poolview.rs` 大小／正負號／時間格式。
+   `journal.rs` 日期換算與檔名判定、紀錄的欄位限制與序列化往返、附加（含被截斷的上一行）與 30 天清理（暫存目錄、假日期）、
+   壞行與其他版本略過計數、依開機分組（時鐘微調、開機後時間倒退）與「上一次開機最後一筆」、程式與 tag 聯集的差異排序與摘要、
+   `Feed` 的開啟／5 分鐘／結束三種紀錄（暫存目錄），`journalview.rs` 時間文字截短。
    `elevate.rs` 的等待測試以測試執行檔自己再啟動一次當作「舊實例」（同一映像名稱，`MEMWARDEN_TEST_ELEVATE_SLEEP` 讓它睡 30 秒），
    確認逾時、結束後立即返回、不等自己、不等其他映像（`cmd.exe`）的程序。`pfnmap.rs` 的一般測試只讀登錄並確認一般權限下拒絕掃描。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
@@ -349,14 +384,27 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    分頁地圖視窗裡的按鈕可加 `MEMWARDEN_PFNMAP_VERIFY=open` 擷圖。以 `PostMessage` 點擊按鈕在這裡同樣沒有生效（真正游標優先），
    所以按鈕到對話框、UAC 的「否」與「是」、新實例以系統管理員身分出現並可掃描，都要由使用者在實際視窗確認
    （Claude 不能替使用者按 UAC）。
-4. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
+4. 記憶體紀錄（M11）：`MEMWARDEN_JOURNAL_VERIFY`（逗號分隔：`on` 本次執行開啟保存紀錄但不改變保存的設定、`open` 啟動時開視窗並固定在 (40, 40)、
+   `kernel`／`programs`／`ws`／`tags` 切換區段、`delete` 開啟刪除確認；沒有設定時介面行為不變）；`MEMWARDEN_JOURNAL_DIR` 改用指定資料夾
+   （截圖用測試資料，不碰真正的紀錄）。截圖放 `reports\journal\`：
+   ```powershell
+   $env:MEMWARDEN_JOURNAL_DIR = "E:\memwarden\reports\journal\data"; $env:MEMWARDEN_JOURNAL_VERIFY = "on,open"
+   .\scripts\capture-window.ps1 -Exe .\target\debug\memwarden.exe -OutDir .\reports\journal\system -Langs zh-TW,en,ja,ko -WaitSeconds 25
+   Remove-Item Env:MEMWARDEN_JOURNAL_DIR, Env:MEMWARDEN_JOURNAL_VERIFY
+   ```
+   偵錯版開著紀錄視窗時 `-WaitSeconds 12` 有時擷到全白的畫面（剛建置完更明顯），25 秒穩定；截圖後檢查中間的像素不是白色。
+   正常結束的紀錄要用 `CloseMainWindow()`（送 `WM_CLOSE`，走 `on_exit`）；`capture-window.ps1` 的 `Stop-Process` 不會寫結束那一筆。
+   從 Claude desktop app 的 PowerShell 工具啟動時，紀錄實際寫在 `C:\Users\<名稱>\AppData\Local\memwarden\journal\`
+   （2026-12-13 確認套件的 `LocalCache\Local` 沒有 memwarden 資料夾），和第 3 節瀏覽器整合登錄被虛擬化的情況不同；
+   從其他環境啟動時仍先確認實際位置。
+5. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件
    （`i18n`、`tabs`、`storage`、`runtime`），用本機 HTTP 伺服器開啟 `popup.html` 檢查。
-5. 不經真實瀏覽器驗證 bridge 與分頁列：把 `powershell.exe` 複製成暫存目錄裡的 `chrome.exe`，
+6. 不經真實瀏覽器驗證 bridge 與分頁列：把 `powershell.exe` 複製成暫存目錄裡的 `chrome.exe`，
    由它啟動 `memwarden-host.exe` 並在收到 `connected:true` 時送出 `tabs` 訊息（格式見 PLAN.md 7.5）。
    memwarden 會把它當成瀏覽器，在應用程式卡片顯示分頁列。測試完記得結束這些程序。
-6. 發佈版量測自身記憶體（工作管理員或 `Get-Process memwarden`）。
-7. M8 實機觀察：把 `dist\memwarden-<版本>-windows-x64.zip` 解壓縮到 repo 以外的資料夾，從檔案總管或一般終端機
+7. 發佈版量測自身記憶體（工作管理員或 `Get-Process memwarden`）。
+8. M8 實機觀察：把 `dist\memwarden-<版本>-windows-x64.zip` 解壓縮到 repo 以外的資料夾，從檔案總管或一般終端機
    啟動（不要從 Claude desktop app 啟動，視窗不會顯示；也不要直接執行 `target\release` 的檔案，開著時會鎖住、
    之後無法重新建置）。開著數小時，記錄被標示「持續成長」的程式、懸停說明的數字與折線，以及 memwarden 自身占用。
    介面只顯示已達門檻的程式，所以同時在背景執行外部記錄器，結束後重播：
@@ -430,13 +478,23 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
     build 26300）驗證，只支援 x64。查詢被拒時視窗顯示「無法讀取」與 NTSTATUS，不影響其他功能。
   - tag 的合計比 `GetPerformanceInfo` 的分頁／非分頁集區小（12-13 實測分頁 926 MB 對 1,310 MB、非分頁 1,181 MB 對 1,368 MB），
     集區的管理資料等不一定記在 tag 下；卡片與視窗摘要的數字因此不同，ⓘ 說明有寫。
-  - 「變化」與速率只能從 memwarden 啟動後算起；開機後已累積的部分要看合計與開機後時間判斷（跨重開機比較是 M11）。
+  - 「變化」與速率只能從 memwarden 啟動後算起；開機後已累積的部分要看合計與開機後時間判斷（跨重開機比較用 M11 的紀錄與比較）。
   - 可能來源是位元組比對：常見位元組會誤判（例如 `Thre` 出現在含 "Thread" 字串的檔案，`File` 符合 204 個檔案），同一個 tag
     也可能由多個驅動程式共用。只掃 `System32\drivers` 第一層：Windows 核心本身（`ntoskrnl.exe` 的 `Mm*`、`Cc*` 等）與從 `DriverStore`
     直接載入的驅動程式（例如顯示卡的 `NVRM`）找不到來源，顯示「找不到」並在懸停說明原因。
   - 檔案描述來自版本資源，`GetFileVersionInfoW` 依 Windows 顯示語言載入 MUI 文字，所以 Microsoft 驅動程式的描述是 Windows 的語言，
     不跟 memwarden 的語言切換（英文介面也可能顯示中文描述）。
   - 掃描（503 個檔案、157 MB）發佈設定約 0.9 秒、偵錯版約 6–9 秒；每個檔案以 1 MB 區塊讀取，不整個讀進記憶體。
+- 記憶體紀錄與比較（`journal.rs`、`journalview.rs`）：
+  - 「開機」以 UTC 時間減開機後時間（`GetTickCount64`，含睡眠與休眠）算出，相差 120 秒內且開機後時間沒有倒退就算同一次開機。
+    啟用「快速啟動」時關機再開機會延續同一次開機（核心集區也沒清空），只有「重新啟動」才是新的一次；ⓘ 說明有寫。
+    時鐘大幅調整（超過 2 分鐘）會被當成新的開機。
+  - 程式與 pool tag 只保存前 15／20 名；某一邊不在前幾名時以 0 計算，差異只是上限（懸停說明有寫）。
+  - 摘要的「程式」是所有程式私有工作集的合計（含打不開的程序），「核心集區」是非分頁加常駐分頁集區，「快取與其他」是使用中減去兩者的餘數；
+    讀不到 PDH 計數器時常駐分頁集區改用分頁集區總量，會高估。
+  - 紀錄由 sampler 執行緒每次取樣判斷是否到期，所以實際間隔是 5 分鐘再加最多一次取樣（2 秒）。結束那一筆最多等 2 秒寫入，
+    磁碟卡住時放棄（不影響結束）。
+  - 本機時間文字以寫入當時的 UTC 位移計算；跨時區或日光節約時間切換後，舊紀錄仍顯示當時的本機時間，檔名也依當時的本機日期。
 - 有程式透過 UI Automation 讀取 memwarden 的介面時（eframe 的 `accesskit`；例如輔助工具、會讀取其他視窗的 AI
   或翻譯工具），memwarden 的私有記憶體會隨讀取次數增加（實測每 2 秒讀一次約 +3 MB／分），對方結束或釋放後歸還。
   量測自身占用時要確認沒有這類程式（`Get-Process -Id <pid> -Module` 出現 `uiautomationcore.dll` 表示曾被讀取）。

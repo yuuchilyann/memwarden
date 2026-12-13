@@ -20,6 +20,8 @@ use crate::growth::{self, Growth};
 use crate::history::{History, Range};
 use crate::i18n::Lang;
 use crate::integration::{self, Integration};
+use crate::journal::Journal;
+use crate::journalview::{self, JournalView};
 use crate::pagefile;
 use crate::pfnmap;
 use crate::pfnview::PfnView;
@@ -43,6 +45,10 @@ const PALETTE: [Color32; 4] = [BLUE, VIOLET, GREEN, AMBER];
 const DISCARD_SETTLE: Duration = Duration::from_secs(5);
 const LANG_KEY: &str = "lang";
 const RANGE_KEY: &str = "history_range";
+/// "on" when the user turned the journal on.
+const JOURNAL_KEY: &str = "journal";
+/// How long exiting waits for the last journal record to be written.
+const JOURNAL_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 const MB: f64 = 1024.0 * 1024.0;
 const GB: f64 = MB * 1024.0;
@@ -67,6 +73,13 @@ pub struct App {
     pool: PoolView,
     /// "Restart as administrator": confirmation and the UAC prompt's outcome.
     elevate: ElevateDialog,
+    /// The memory journal switch and its writer (`journal.rs`).
+    journal: Journal,
+    /// The journal setting as loaded; saved back unchanged when a
+    /// verification run turned the journal on.
+    journal_kept: Option<bool>,
+    /// The journal and comparison window.
+    journal_view: JournalView,
 }
 
 /// Verification only: `MEMWARDEN_ELEVATE_VERIFY=confirm` opens the restart
@@ -342,8 +355,12 @@ impl App {
         theme::apply(&cc.egui_ctx);
         theme::set_fonts(&cc.egui_ctx, lang);
         let governor = Arc::new(Mutex::new(Governor::new()));
+        // Off unless the user turned it on.
+        let journal_on = cc.storage.and_then(|s| s.get_string(JOURNAL_KEY)).is_some_and(|v| v == "on");
+        let verify = journalview::Verify::from_env();
+        let journal = Journal::start(cc.egui_ctx.clone(), journal_on || verify.on);
         Self {
-            rx: sampler::spawn(cc.egui_ctx.clone(), SAMPLE_INTERVAL, governor.clone()),
+            rx: sampler::spawn(cc.egui_ctx.clone(), SAMPLE_INTERVAL, governor.clone(), journal.feed()),
             latest: None,
             started: Instant::now(),
             history: History::default(),
@@ -365,6 +382,9 @@ impl App {
             pfn: PfnView::new(),
             pool: PoolView::new(),
             elevate: ElevateDialog::new(),
+            journal,
+            journal_kept: verify.on.then_some(journal_on),
+            journal_view: JournalView::new(&verify),
         }
     }
 
@@ -522,12 +542,12 @@ impl eframe::App for App {
         if let (Some(run), Some(snap)) = (self.controls.last_discard.as_mut(), self.latest.as_ref()) {
             measure_discard(run, &browsers, snap);
         }
-        let Self { latest, history, range, filter, started, lang, controls, browser_switch, tree, .. } = self;
+        let Self { latest, history, range, filter, started, lang, controls, browser_switch, tree, journal, .. } = self;
 
-        let picked = egui::Panel::top("header")
+        let (picked, open_journal) = egui::Panel::top("header")
             .frame(Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(20, 14)))
             .show_separator_line(false)
-            .show(ui, |ui| header(ui, latest.as_ref(), *lang, lowered, browser_switch))
+            .show(ui, |ui| header(ui, latest.as_ref(), *lang, lowered, browser_switch, journal))
             .inner;
         if let Some(new_lang) = picked {
             *lang = new_lang;
@@ -571,8 +591,12 @@ impl eframe::App for App {
         if open_pool {
             self.pool.open();
         }
+        if open_journal {
+            self.journal_view.open();
+        }
         let latest = self.latest.as_ref();
         self.pool.show(ui.ctx(), latest.map(|s| &s.pool), latest.map_or(Duration::ZERO, |s| s.uptime));
+        self.journal_view.show(ui.ctx(), &self.journal, latest.map(|s| &s.record));
         if self.pfn.show(ui.ctx(), frame.info().cpu_usage) {
             self.elevate.request();
         }
@@ -582,11 +606,15 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         lock(&self.governor).restore_all();
+        // The record of a normal exit, when the journal is on.
+        self.journal.finish(self.latest.as_ref().map(|s| &s.record), JOURNAL_EXIT_WAIT);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(LANG_KEY, self.lang.code().to_owned());
         storage.set_string(RANGE_KEY, self.range.code().to_owned());
+        let on = self.journal_kept.unwrap_or_else(|| self.journal.enabled());
+        storage.set_string(JOURNAL_KEY, if on { "on" } else { "off" }.to_owned());
     }
 }
 
@@ -635,9 +663,18 @@ fn fmt_change(decrease: i64) -> String {
 
 // ---------- sections ----------
 
-/// Returns the newly picked language, if the user changed it.
-fn header(ui: &mut Ui, latest: Option<&Snapshot>, lang: Lang, lowered: usize, switch: &mut BrowserSwitch) -> Option<Lang> {
+/// Returns the newly picked language, if the user changed it, and whether
+/// the journal window was asked for.
+fn header(
+    ui: &mut Ui,
+    latest: Option<&Snapshot>,
+    lang: Lang,
+    lowered: usize,
+    switch: &mut BrowserSwitch,
+    journal: &Journal,
+) -> (Option<Lang>, bool) {
     let mut picked = lang;
+    let mut open_journal = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new("memwarden").size(22.0).strong());
         ui.label(RichText::new(t!("app.subtitle")).size(14.0).color(MUTED));
@@ -652,6 +689,8 @@ fn header(ui: &mut Ui, latest: Option<&Snapshot>, lang: Lang, lowered: usize, sw
                 });
             ui.add_space(8.0);
             browser_switch(ui, switch);
+            ui.add_space(8.0);
+            open_journal = journal_switch(ui, journal);
             ui.add_space(8.0);
             if lowered > 0 {
                 ui.label(RichText::new(t!("status.lowered", count = lowered)).size(12.0).color(AMBER));
@@ -671,7 +710,33 @@ fn header(ui: &mut Ui, latest: Option<&Snapshot>, lang: Lang, lowered: usize, sw
             }
         });
     });
-    (picked != lang).then_some(picked)
+    ((picked != lang).then_some(picked), open_journal)
+}
+
+/// The journal checkbox and the button to its window (laid out right to
+/// left). Records are written only while it is on. Returns whether the
+/// window was asked for.
+fn journal_switch(ui: &mut Ui, journal: &Journal) -> bool {
+    let open = ui
+        .add(egui::Button::new(RichText::new(t!("journal.open")).size(12.0)).small())
+        .on_hover_text(t!("journal.open_help"))
+        .clicked();
+    let mut on = journal.enabled();
+    let dir = journal.dir().map_or_else(String::new, |d| d.display().to_string());
+    let response = ui
+        .add_enabled(journal.available(), egui::Checkbox::new(&mut on, t!("journal.toggle")))
+        .on_hover_text(t!("journal.toggle_help", dir = dir))
+        .on_disabled_hover_text(t!("journal.unavailable"));
+    if response.changed() {
+        journal.set_enabled(on);
+    }
+    if journal.enabled()
+        && let Some(error) = journal.status().error
+    {
+        ui.label(RichText::new(t!("journal.failed_short")).size(12.0).color(RED))
+            .on_hover_text(t!("journal.failed", error = error));
+    }
+    open
 }
 
 /// Checkbox that registers memwarden-host with the browsers. Changes happen

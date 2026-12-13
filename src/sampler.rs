@@ -12,6 +12,7 @@ use crate::audio;
 use crate::classify::{self, AppUsage};
 use crate::composition::{self, Composition};
 use crate::growth;
+use crate::journal::{self, Record};
 use crate::pagefile::{self, PageFiles};
 use crate::pooltag::{self, PoolTags};
 use crate::priority::Governor;
@@ -31,10 +32,18 @@ pub struct Snapshot {
     pub pool: Result<Arc<PoolTags>, i32>,
     /// Time since Windows started.
     pub uptime: Duration,
+    /// This sample as a journal record, to compare with earlier ones. Built
+    /// with every sample; written to disk only while the journal is on.
+    pub record: Record,
 }
 
 /// Starts sampling every `interval`; the UI is woken after each new snapshot.
-pub fn spawn(ctx: egui::Context, interval: Duration, governor: Arc<Mutex<Governor>>) -> Receiver<Snapshot> {
+pub fn spawn(
+    ctx: egui::Context,
+    interval: Duration,
+    governor: Arc<Mutex<Governor>>,
+    mut journal: journal::Feed,
+) -> Receiver<Snapshot> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("sampler".into())
@@ -57,22 +66,27 @@ pub fn spawn(ctx: egui::Context, interval: Duration, governor: Arc<Mutex<Governo
                     growth.update(&mut apps, now);
                     governor.lock().unwrap_or_else(|e| e.into_inner()).sync(&mut apps);
                     let pagefile = pagefile::query(sys.phys_total);
+                    let lists = counters.as_mut().and_then(PageCounters::read);
                     let inputs = composition::Inputs {
                         phys_total: sys.phys_total,
                         phys_avail: sys.phys_avail,
                         kernel_nonpaged: sys.kernel_nonpaged,
-                        lists: counters.as_mut().and_then(PageCounters::read),
+                        lists,
                         installed,
                     };
-                    let composition =
-                        composition::compose(&classify::residents(&procs), &inputs, composition::TOP_PROGRAMS);
+                    let residents = classify::residents(&procs);
+                    let composition = composition::compose(&residents, &inputs, composition::TOP_PROGRAMS);
                     if pool.as_ref().is_none_or(|(read, _)| now.duration_since(*read) >= pooltag::INTERVAL) {
                         let tags = pool_reader.read().map(|usage| Arc::new(pool_tracker.update(&usage, now)));
                         pool = Some((now, tags));
                     }
                     let pool = pool.as_ref().map_or(Err(0), |(_, tags)| tags.clone());
                     let uptime = system::uptime();
-                    let snap = Snapshot { taken: now, sys, apps, denied, pagefile, composition, pool, uptime };
+                    let tags = pool.as_ref().ok().map(|p| &**p);
+                    let record = Record::build(journal::Stamp::now(), &sys, lists, &apps, &residents, tags, uptime);
+                    // Hands it to the journal's own thread when one is due.
+                    journal.offer(&record, now);
+                    let snap = Snapshot { taken: now, sys, apps, denied, pagefile, composition, pool, uptime, record };
                     if tx.send(snap).is_err() {
                         break; // UI closed
                     }

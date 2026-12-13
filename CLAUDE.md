@@ -16,6 +16,10 @@ Key rules (details in HANDOFF.md):
   `pooltag.rs` (pool tag totals via `NtQuerySystemInformation`) and `driverscan.rs` (reads `System32\drivers\*.sys` and their
   version resources, only when the user presses the button, on a background thread) are read-only: they never load, unload or
   change a driver or service, open no process, need no administrator rights, and keep results in memory only.
+  Only `journal.rs` writes the memory journal (`%LOCALAPPDATA%\memwarden\journal\YYYY-MM-DD.jsonl`), only while the user has
+  "Keep a journal" on (off by default); it deletes only its own `.jsonl` files (older than 30 days, or all after the user confirms).
+  A record holds only numbers, program executable names with category, and pool tags: never command lines, PIDs, window titles,
+  tab URLs or titles, user names or paths.
   Open processes through `process::open_instance` (checks PID + start time); elsewhere use `PROCESS_QUERY_LIMITED_INFORMATION` only.
 - Every user-visible string goes into all four `locales/*.yml` files.
 - Never display, log or persist process command lines.

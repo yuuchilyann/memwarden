@@ -23,6 +23,8 @@ mod growth;
 mod history;
 mod i18n;
 mod integration;
+mod journal;
+mod journalview;
 mod priority;
 mod pagefile;
 mod pfngrid;

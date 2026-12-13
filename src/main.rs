@@ -38,6 +38,7 @@ mod proctree;
 mod sampler;
 mod system;
 mod theme;
+mod tray;
 mod trim;
 
 fn main() -> eframe::Result {

@@ -167,6 +167,26 @@ UI 執行緒                                    journal-read 執行緒（開啟�
 清單只保留每筆的時間、開機時間、種類與所在行號，選到某一筆才重新讀那一行，一個月約 9 千筆不會整份留在記憶體。
 
 ```
+UI 執行緒（eframe）                              tray 執行緒（第一次隱藏時建立，之後一直在）
+  App::logic（每次喚醒都呼叫，隱藏時也是）        隱藏的最上層視窗（WS_EX_TOOLWINDOW，不顯示）
+    drain_samples → history（隱藏時照常）          wndproc：圖示回呼（版本 4）
+    close_requested → Gate::close_requested          NIN_SELECT／NIN_KEYSELECT／雙擊 → Event::Open
+      Exit：不攔截 → save → on_exit                  WM_CONTEXTMENU → 選單「開啟 memwarden／結束」
+      Cancel：CancelClose                            WM_COMMAND → Event::Open／Event::Quit
+      Hide：CancelClose + Tray::show（NIM_ADD）     ─mpsc─▶ + ctx.request_repaint()
+            + Visible(false)                         TaskbarCreated → 先 NIM_DELETE 再 NIM_ADD（應顯示時）
+    Tray::poll：Open → Tray::hide + Visible(true)
+                      + Minimized(false) + Focus
+                Quit → Gate::quit + Close
+  App::ui（只在可見時）：標題列勾選、第一次說明對話框（Modal）
+  on_exit → Tray::hide（NIM_DELETE）
+```
+
+隱藏時 eframe 不呼叫 `ui()`，但每次 `request_repaint`（sampler 每 2 秒一次、tray 執行緒送出事件時）都會呼叫 `App::logic`，
+所以取樣、關閉攔截與圖示事件都在 `logic()` 處理。圖示只在視窗隱藏時出現；`Shell_NotifyIconW` 從 UI 執行緒與 tray 執行緒
+都可能呼叫，以 `Mutex<Shared>`（是否顯示、提示文字）序列化。
+
+```
 舊的 memwarden（一般權限）                         新的 memwarden（系統管理員）
   PfnView「以系統管理員身分重新啟動…」／           main()：elevate::parse_after(參數)
   apps_card 同名小按鈕 → ElevateDialog（Modal）       → wait_for_exit(舊實例, 10 秒)
@@ -199,6 +219,7 @@ UI 執行緒                                    journal-read 執行緒（開啟�
 | `src/pooltag.rs` | 核心集區依 pool tag（唯讀）：`NtQuerySystemInformation(SystemPoolTagInformation = 22)`（一般權限，緩衝區不足依回傳長度重試）、x64 結構解析（純函式）、每個 tag 自 memwarden 第一次看到後的變化與每小時速率（滿 30 分鐘才有）、前 30 名 ∪ 成長前 10 名；`Tag` 以文字序列化 |
 | `src/driverscan.rs` | 找出 pool tag 的可能來源（唯讀，背景執行緒，使用者按下才執行，同時只有一個）：讀 `%SystemRoot%\System32\drivers\*.sys`（不遞迴）比對位元組、`GetFileVersionInfoW`／`VerQueryValueW` 讀公司與描述；每個 tag 最多 3 個檔名（其他公司優先）、總數、是否全是 Microsoft |
 | `src/journal.rs` | 記憶體紀錄（M11）：唯一寫紀錄檔的模組。紀錄格式第 1 版（`Record`，只有數字、程式名稱與類別、pool tag）、本機時間與開機時間（`GetLocalTime`／`GetSystemTime` 算 UTC 位移，日期換算為純函式）、`append`（換行修補）、`clean`（只刪 `YYYY-MM-DD.jsonl` 且 30 天以上）、`delete_all`（資料夾內 `.jsonl`）、`load_index`（壞行略過並計數）、`group_boots`、`default_selection`、差異與摘要；`Journal`（開關與寫入執行緒）、`Feed`（sampler 端的到期判定）；`MEMWARDEN_JOURNAL_DIR` 只供驗證使用 |
+| `src/tray.rs` | 關閉時縮到通知區域（M12）：唯一呼叫 `Shell_NotifyIconW` 的模組。自己執行緒上的隱藏視窗接收圖示回呼與 `TaskbarCreated`，事件經 channel 交給 UI；memwarden 自己的圖示（資源 1，測試版沒有時用系統預設）、提示文字、右鍵選單；`Gate`：按 X 時結束／取消／隱藏與第一次說明的純邏輯 |
 | `src/journalview.rs` | 「紀錄與比較」視窗（egui `Window`）：狀態列、依開機分組的清單（新的在上，記錄清單用 `show_rows`）、當時／現在／差異的摘要一行與四個區段（系統、核心集區、程式、pool tag）、刪除全部紀錄的確認（`Modal`）；`MEMWARDEN_JOURNAL_VERIFY` 只供驗證截圖使用 |
 | `src/poolview.rs` | 「核心集區依驅動程式」視窗（egui `Window`）：摘要（開機後時間、非分頁／分頁合計、tag 數、觀察時間）、依合計／依成長排序、掃描按鈕與進度、表格與 ⓘ 說明；`MEMWARDEN_POOLTAG_VERIFY` 只供驗證截圖使用 |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
@@ -227,6 +248,7 @@ UI 執行緒                                    journal-read 執行緒（開啟�
 | `locales/*.yml` | 介面文字（每語言一檔，缺字回退英文） |
 | `scripts/capture-window.ps1` | 擷取 memwarden 視窗截圖（驗證 UI 用） |
 | `scripts/verify-pfnmap.ps1` | 實體分頁地圖驗證：每個畫面以環境變數各啟動一次 memwarden、等標題出現預期狀態後擷圖，再只停止它；`-Scan` 需要系統管理員，`-DryRun` 一般權限跑流程 |
+| `scripts/verify-tray.ps1` | 關閉時縮到通知區域驗證（不用滑鼠）：自己啟動 memwarden（已有 memwarden 在執行時拒絕），以 `WM_CLOSE` 與對圖示視窗 `PostMessage` 模擬按 X、點圖示、`TaskbarCreated`、選單「結束」，量測隱藏時 CPU 與私有記憶體，等一筆 5 分鐘紀錄，擷取說明對話框四語系；紀錄寫暫存資料夾，只停止自己啟動的程序 |
 | `scripts/verify-pfnmap-admin.ps1` | 在系統管理員 PowerShell 執行上面的腳本加 `-Scan`（使用者執行；Claude 無法按 UAC） |
 | `scripts/package.ps1` | 建置發佈版並打包 zip（CI 的 release workflow 也用它）；標籤版本須等於 `Cargo.toml` |
 | `scripts/make-icon.py` | 繪製圖示（Python + Pillow），只在修改圖示時執行，產物已提交 |
@@ -266,6 +288,11 @@ UI 執行緒                                    journal-read 執行緒（開啟�
   `journal.rs` 是唯一寫紀錄檔的模組：只在使用者勾選「保存紀錄」（預設關閉，存在 eframe storage 的 `journal` 鍵）後，
   在自己的執行緒把紀錄附加到 `%LOCALAPPDATA%\memwarden\journal\YYYY-MM-DD.jsonl`，寫入時只刪除同一資料夾中 30 天以上的
   `YYYY-MM-DD.jsonl`；「刪除全部紀錄…」經確認後刪除資料夾內的 `.jsonl`（資料夾空了就一併刪除）。不讀寫其他位置的檔案。
+  `tray.rs` 是唯一呼叫 `Shell_NotifyIconW` 的模組：只有使用者勾選「關閉時縮到通知區域」（預設關閉，eframe storage 的 `close_to_tray`，
+  第一次說明是否看過記在 `tray_hinted`）後按 X，才建立自己的隱藏視窗並加入 memwarden 自己的圖示，叫回或結束時移除。
+  不碰其他程序、不寫登錄、不寫檔；以系統管理員執行時只對自己的視窗以 `ChangeWindowMessageFilterEx` 放行圖示回呼與
+  `TaskbarCreated` 兩個訊息。圖示選單的「結束」與說明對話框的「結束 memwarden」走正常結束流程（`ViewportCommand::Close`
+  且這次不攔截，`on_exit` 照常寫結束紀錄、還原優先權）；「以系統管理員身分重新啟動」也先 `Gate::quit` 再關閉。
 - **i18n**：使用者看得到的字串一律加入四個 `locales/*.yml`，用 `t!("key", name = value)`。
   鍵名用「區塊.項目」（例如 `kpi.commit.title`）。
   翻譯在編譯期內嵌，**只改 `.yml` 不會觸發重新編譯**，介面會顯示鍵名；改完先 `touch src/main.rs`
@@ -293,7 +320,7 @@ UI 執行緒                                    journal-read 執行緒（開啟�
     `journal.rs` 的 `builds_records_without_identifying_details` 測試檢查允許的欄位。一筆約 2.7 KB（本機實測），一天約 290 筆、約 0.8 MB。
 - **平台程式碼**：Windows API 呼叫集中在 `system.rs`、`process.rs`（及 M3 新增模組）與 `host/src/`，UI 不直接呼叫 Win32。
 - **字型**：不打包字型檔，執行時讀取 `C:\Windows\Fonts`。
-- **自身占用**：新增功能後用發佈版量測 memwarden 的私有記憶體，目標 < 160 MB（2026-12-13 M11：關閉 136.3 MB、開啟 136.7 MB、開啟並開著紀錄視窗 137.3 MB，各啟動 75 秒）。
+- **自身占用**：新增功能後用發佈版量測 memwarden 的私有記憶體，目標 < 160 MB（2026-12-13 M11：關閉 136.3 MB、開啟 136.7 MB、開啟並開著紀錄視窗 137.3 MB，各啟動 75 秒；M12：可見 135.2 MB、CPU 2.9%（單核心），縮到通知區域後 143.2 MB、2.3%）。
 
 ## 6. egui 0.37 API 注意事項
 
@@ -314,7 +341,7 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 130 項 + host 10 項，另有 6 項 `#[ignore]` 實機診斷），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 139 項 + host 10 項，另有 7 項 `#[ignore]` 實機診斷），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
    純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
@@ -328,6 +355,9 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    `journal.rs` 日期換算與檔名判定、紀錄的欄位限制與序列化往返、附加（含被截斷的上一行）與 30 天清理（暫存目錄、假日期）、
    壞行與其他版本略過計數、依開機分組（時鐘微調、開機後時間倒退）與「上一次開機最後一筆」、程式與 tag 聯集的差異排序與摘要、
    `Feed` 的開啟／5 分鐘／結束三種紀錄（暫存目錄），`journalview.rs` 時間文字截短。
+   `tray.rs` 的 `Gate`（未勾選、第一次說明、說明被關掉、隱藏中再收到關閉、從選單或說明結束、取消勾選）、提示文字截斷（不留半個代理對），
+   以及實際建立圖示視窗並對它 `PostMessage` 圖示回呼與選單命令（不加入圖示，通知區域不會出現東西）。
+   `cargo test tray_icon_on -- --ignored --nocapture` 實際把圖示加入通知區域 5 秒（含一次 `TaskbarCreated` 重新加入）再移除。
    `elevate.rs` 的等待測試以測試執行檔自己再啟動一次當作「舊實例」（同一映像名稱，`MEMWARDEN_TEST_ELEVATE_SLEEP` 讓它睡 30 秒），
    確認逾時、結束後立即返回、不等自己、不等其他映像（`cmd.exe`）的程序。`pfnmap.rs` 的一般測試只讀登錄並確認一般權限下拒絕掃描。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
@@ -397,14 +427,31 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    從 Claude desktop app 的 PowerShell 工具啟動時，紀錄實際寫在 `C:\Users\<名稱>\AppData\Local\memwarden\journal\`
    （2026-12-13 確認套件的 `LocalCache\Local` 沒有 memwarden 資料夾），和第 3 節瀏覽器整合登錄被虛擬化的情況不同；
    從其他環境啟動時仍先確認實際位置。
-5. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
+5. 關閉時縮到通知區域（M12）：`MEMWARDEN_TRAY_VERIFY`（逗號分隔：`on`／`off` 本次執行開啟或關閉設定、`fresh`／`hinted` 當作還沒看過或已看過說明、
+   `hint` 啟動時就打開第一次說明對話框、`hide`（含 `on,hinted`）第一次取樣顯示後直接縮到通知區域，以上都不保存；有設定時把圖示事件與
+   關閉判定印到 stderr，沒有設定時介面行為不變）。`scripts\verify-tray.ps1` 不用滑鼠跑完整流程（見下）並印出 OK／FAILED：
+   ```powershell
+   .\scripts\verify-tray.ps1 -Exe .\target\release\memwarden.exe -OutDir .\reports\tray
+   ```
+   約 7 分鐘（要等一筆 5 分鐘紀錄）；已有 memwarden 在執行時拒絕執行。紀錄寫在暫存資料夾（`MEMWARDEN_JOURNAL_DIR`）、
+   設定以驗證旗標覆寫且不保存。只要說明對話框截圖：
+   ```powershell
+   $env:MEMWARDEN_JOURNAL_DIR = "$env:TEMP\memwarden-tray-journal"; $env:MEMWARDEN_TRAY_VERIFY = "on,fresh,hint"
+   .\scripts\capture-window.ps1 -Exe .\target\debug\memwarden.exe -OutDir .\reports\tray\hint -Langs zh-TW,en,ja,ko -WaitSeconds 15
+   Remove-Item Env:MEMWARDEN_JOURNAL_DIR, Env:MEMWARDEN_TRAY_VERIFY
+   ```
+   不用滑鼠模擬按 X 與圖示：對自己啟動的 memwarden 主視窗 `CloseMainWindow()`（`WM_CLOSE`，等同按 X）；圖示視窗是類別
+   `memwarden-tray` 的隱藏最上層視窗（用 `EnumWindows` 找屬於該 PID 的），對它 `PostMessage` `WM_APP+1`、lParam `0x10400`（`NIN_SELECT`，
+   等同左鍵）叫回，`WM_COMMAND`、wParam `2` 等同選單「結束」，`RegisterWindowMessage("TaskbarCreated")` 等同 Explorer 重新啟動。
+   測試寫紀錄時一律設 `MEMWARDEN_JOURNAL_DIR`，不碰使用者的紀錄。真正點圖示、右鍵選單的外觀與位置、叫回後是否真的到前景，要在實際桌面確認。
+6. 擴充功能：`node --test "extension/tests/*.test.mjs"`（需要 Node.js；只測不需瀏覽器的邏輯與四語系一致性）。
    彈出視窗的版面可以在暫存目錄複製一份 `extension/`，在 `popup.js` 前加一個假的 `chrome` 物件
    （`i18n`、`tabs`、`storage`、`runtime`），用本機 HTTP 伺服器開啟 `popup.html` 檢查。
-6. 不經真實瀏覽器驗證 bridge 與分頁列：把 `powershell.exe` 複製成暫存目錄裡的 `chrome.exe`，
+7. 不經真實瀏覽器驗證 bridge 與分頁列：把 `powershell.exe` 複製成暫存目錄裡的 `chrome.exe`，
    由它啟動 `memwarden-host.exe` 並在收到 `connected:true` 時送出 `tabs` 訊息（格式見 PLAN.md 7.5）。
    memwarden 會把它當成瀏覽器，在應用程式卡片顯示分頁列。測試完記得結束這些程序。
-7. 發佈版量測自身記憶體（工作管理員或 `Get-Process memwarden`）。
-8. M8 實機觀察：把 `dist\memwarden-<版本>-windows-x64.zip` 解壓縮到 repo 以外的資料夾，從檔案總管或一般終端機
+8. 發佈版量測自身記憶體（工作管理員或 `Get-Process memwarden`）。
+9. M8 實機觀察：把 `dist\memwarden-<版本>-windows-x64.zip` 解壓縮到 repo 以外的資料夾，從檔案總管或一般終端機
    啟動（不要從 Claude desktop app 啟動，視窗不會顯示；也不要直接執行 `target\release` 的檔案，開著時會鎖住、
    之後無法重新建置）。開著數小時，記錄被標示「持續成長」的程式、懸停說明的數字與折線，以及 memwarden 自身占用。
    介面只顯示已達門檻的程式，所以同時在背景執行外部記錄器，結束後重播：
@@ -514,6 +561,12 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
   - 從 Claude desktop app 等 MSIX 套件啟動的 memwarden（第 3 節的登錄與 `%LOCALAPPDATA%` 虛擬化），重新啟動後的實例是否仍在同一個套件環境中，沒有實測。
 - 關閉建議：只剩系統匣圖示的程式（LINE 等）無法由 memwarden 關閉，只能提示；檔案同步程式
   （`close::KEEP_RUNNING`）不列入建議。按 X 只是縮到系統匣的程式，關閉後會顯示「仍在背景執行」。
+- 關閉時縮到通知區域（`tray.rs`）：
+  - 圖示只在視窗隱藏時出現。Windows 11 預設把新圖示收在「^」（隱藏的圖示）裡，第一次說明有寫；要固定顯示由使用者在工作列設定調整。
+  - 隱藏時再開一個 memwarden，新的那個不會叫回舊的（同時兩個 memwarden 時第二個不顯示，見第 7 節），列為後續。
+  - 登出或關機時 winit 不處理 `WM_QUERYENDSESSION`／`WM_ENDSESSION`，不論是否隱藏都不會呼叫 `on_exit`（沒有結束紀錄），也不會卡住關機。
+  - 叫回時以 `ViewportCommand::Focus` 移到前景；使用者剛點過圖示，Windows 通常允許，但前景限制下可能只在工作列閃爍。
+  - 圖示加不進去時改為最小化（仍在執行，可從工作列找回）。
 - 執行檔沒有程式碼簽章，第一次執行會出現 SmartScreen 警告（README 有說明）。
 - CI 的 Windows runner 會讓子程序繼承 Low 記憶體優先權；測試不能假設新程序是 Normal（見 `priority.rs` 測試）。
 - 分頁檔由系統管理時的最大值依 Microsoft 文件計算（RAM × 3 或 4 GB 取大、不超過磁碟 1/8、受剩餘空間限制），

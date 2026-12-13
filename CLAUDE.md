@@ -20,6 +20,8 @@ Key rules (details in HANDOFF.md):
   "Keep a journal" on (off by default); it deletes only its own `.jsonl` files (older than 30 days, or all after the user confirms).
   A record holds only numbers, program executable names with category, and pool tags: never command lines, PIDs, window titles,
   tab URLs or titles, user names or paths.
+  Only `tray.rs` calls `Shell_NotifyIconW` (its own hidden window and icon, only after the user turned on "Close to tray" and pressed X);
+  it touches no other process and writes no registry value or file.
   Open processes through `process::open_instance` (checks PID + start time); elsewhere use `PROCESS_QUERY_LIMITED_INFORMATION` only.
 - Every user-visible string goes into all four `locales/*.yml` files.
 - Never display, log or persist process command lines.

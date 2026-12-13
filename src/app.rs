@@ -30,6 +30,7 @@ use crate::priority::Governor;
 use crate::process::Instance;
 use crate::proctree;
 use crate::trim;
+use crate::tray::{self, Gate, OnClose, Tray};
 use crate::sampler::{self, Snapshot};
 use crate::theme::{
     self, AMBER, BLUE, CARD, CARD_BORDER, CRITICAL_PCT, CYAN, GREEN, MUTED, ORANGE, RED, SLATE, TRACK, VIOLET,
@@ -49,6 +50,10 @@ const RANGE_KEY: &str = "history_range";
 const JOURNAL_KEY: &str = "journal";
 /// How long exiting waits for the last journal record to be written.
 const JOURNAL_EXIT_WAIT: Duration = Duration::from_secs(2);
+/// "on" when the window's X hides memwarden to the notification area.
+const TRAY_KEY: &str = "close_to_tray";
+/// "yes" once the user has read the one-time explanation.
+const TRAY_HINT_KEY: &str = "tray_hinted";
 
 const MB: f64 = 1024.0 * 1024.0;
 const GB: f64 = MB * 1024.0;
@@ -80,6 +85,71 @@ pub struct App {
     journal_kept: Option<bool>,
     /// The journal and comparison window.
     journal_view: JournalView,
+    /// "Close to notification area": what the window's X does.
+    gate: Gate,
+    /// The notification area icon, started the first time memwarden hides.
+    tray: Option<Tray>,
+    /// The tray settings as loaded; saved back unchanged when a verification
+    /// run changed them.
+    tray_kept: Option<(bool, bool)>,
+    tray_verify: TrayVerify,
+    /// Frames shown so far (a verification run hides only after the first
+    /// frames, which eframe shows the window for).
+    frames: u32,
+}
+
+/// Verification only: `MEMWARDEN_TRAY_VERIFY` (comma-separated) `on` / `off`
+/// turn "Close to notification area" on or off for this run, `fresh` /
+/// `hinted` treat the one-time explanation as not yet shown or already
+/// shown, `hint` opens the explanation at start as if X was pressed, and
+/// `hide` (implying `on,hinted`) hides to the notification area once the
+/// first sample is shown. None of these is saved. Set, memwarden also prints its tray events and
+/// close decisions to stderr. Unset, nothing changes.
+const TRAY_VERIFY_ENV: &str = "MEMWARDEN_TRAY_VERIFY";
+
+#[derive(Default)]
+struct TrayVerify {
+    active: bool,
+    on: bool,
+    off: bool,
+    fresh: bool,
+    hinted: bool,
+    hint: bool,
+    hide: bool,
+}
+
+impl TrayVerify {
+    fn from_env() -> TrayVerify {
+        let Ok(text) = std::env::var(TRAY_VERIFY_ENV) else { return TrayVerify::default() };
+        let text = text.to_ascii_lowercase();
+        let has = |f: &str| text.split(',').any(|x| x.trim() == f);
+        TrayVerify {
+            active: true,
+            on: has("on"),
+            off: has("off"),
+            fresh: has("fresh"),
+            hinted: has("hinted"),
+            hint: has("hint"),
+            hide: has("hide"),
+        }
+    }
+
+    /// The setting and the explanation flag for this run; `None` when the
+    /// saved values are used (and saved back as changed).
+    fn overrides(&self, on: bool, hinted: bool) -> Option<(bool, bool)> {
+        let changed = self.on || self.off || self.fresh || self.hinted || self.hide;
+        changed.then(|| {
+            let on = if self.off { false } else { on || self.on || self.hide };
+            let hinted = if self.fresh { false } else { hinted || self.hinted || self.hide };
+            (on, hinted)
+        })
+    }
+
+    fn log(&self, what: &str) {
+        if self.active {
+            eprintln!("memwarden tray: {what}");
+        }
+    }
 }
 
 /// Verification only: `MEMWARDEN_ELEVATE_VERIFY=confirm` opens the restart
@@ -123,15 +193,20 @@ impl ElevateDialog {
 
     /// After the new instance started, closes this one the normal way, so
     /// `on_exit` restores lowered priorities and `save` keeps the settings.
-    fn poll(&mut self, ctx: &egui::Context) {
-        let Some(done) = self.running.as_ref().and_then(Relaunch::poll) else { return };
+    /// Returns true when it asked to close.
+    fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let Some(done) = self.running.as_ref().and_then(Relaunch::poll) else { return false };
         self.running = None;
         match done {
             Ok(()) => {
                 self.started = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                true
             }
-            Err(failure) => self.outcome = Some(failure),
+            Err(failure) => {
+                self.outcome = Some(failure);
+                false
+            }
         }
     }
 
@@ -359,6 +434,15 @@ impl App {
         let journal_on = cc.storage.and_then(|s| s.get_string(JOURNAL_KEY)).is_some_and(|v| v == "on");
         let verify = journalview::Verify::from_env();
         let journal = Journal::start(cc.egui_ctx.clone(), journal_on || verify.on);
+        // Off unless the user turned it on.
+        let tray_on = cc.storage.and_then(|s| s.get_string(TRAY_KEY)).is_some_and(|v| v == "on");
+        let hinted = cc.storage.and_then(|s| s.get_string(TRAY_HINT_KEY)).is_some_and(|v| v == "yes");
+        let tray_verify = TrayVerify::from_env();
+        let (run_on, run_hinted) = tray_verify.overrides(tray_on, hinted).unwrap_or((tray_on, hinted));
+        let mut gate = Gate::new(run_on, run_hinted);
+        if tray_verify.hint {
+            gate.close_requested();
+        }
         Self {
             rx: sampler::spawn(cc.egui_ctx.clone(), SAMPLE_INTERVAL, governor.clone(), journal.feed()),
             latest: None,
@@ -385,6 +469,131 @@ impl App {
             journal,
             journal_kept: verify.on.then_some(journal_on),
             journal_view: JournalView::new(&verify),
+            gate,
+            tray: None,
+            tray_kept: tray_verify.overrides(tray_on, hinted).map(|_| (tray_on, hinted)),
+            tray_verify,
+            frames: 0,
+        }
+    }
+
+    /// The icon's tooltip: memwarden and the physical memory in use.
+    fn tray_tip(&self) -> String {
+        match &self.latest {
+            Some(s) => t!("tray.tip", pct = format!("{:.0}", s.sys.phys_pct())).into_owned(),
+            None => "memwarden".to_owned(),
+        }
+    }
+
+    /// Hides the window and shows the notification area icon. If the icon
+    /// cannot be shown, minimizes instead, so memwarden keeps running and
+    /// stays reachable from the taskbar.
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            match Tray::start(ctx) {
+                Ok(t) => self.tray = Some(t),
+                Err(e) => self.tray_verify.log(&format!("start failed: {e}")),
+            }
+        }
+        let tip = self.tray_tip();
+        if self.tray.as_ref().is_some_and(|t| t.show(&tip)) {
+            self.tray_verify.log("hidden");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            self.tray_verify.log("icon refused; minimized instead");
+            self.gate.shown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// Shows the window again from the notification area.
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.tray_verify.log("open");
+        self.gate.shown();
+        if let Some(t) = &self.tray {
+            t.hide();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// The icon's clicks and the window's close requests. Runs every pass,
+    /// also while the window is hidden (`App::logic`).
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        while let Some(event) = self.tray.as_ref().and_then(Tray::poll) {
+            match event {
+                tray::Event::Open => {
+                    if self.gate.hidden() {
+                        self.restore_from_tray(ctx);
+                    }
+                }
+                tray::Event::Quit => {
+                    self.tray_verify.log("quit");
+                    self.gate.quit();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if self.tray_verify.hide && self.latest.is_some() && self.frames >= 3 {
+            self.tray_verify.hide = false;
+            if self.gate.close_requested() == OnClose::Hide {
+                self.hide_to_tray(ctx);
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let decision = self.gate.close_requested();
+            self.tray_verify.log(&format!("close requested: {decision:?}"));
+            match decision {
+                OnClose::Exit => {}
+                OnClose::Cancel => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+                OnClose::Hide => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.hide_to_tray(ctx);
+                }
+            }
+        }
+    }
+
+    /// The one-time explanation shown the first time X hides memwarden.
+    fn tray_hint(&mut self, ctx: &egui::Context) {
+        if !self.gate.hint_open() {
+            return;
+        }
+        let mut hide = false;
+        let mut exit = false;
+        let frame = Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, CARD_BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(20));
+        let modal = egui::Modal::new(egui::Id::unique("tray_hint")).frame(frame).backdrop_color(Color32::from_black_alpha(160));
+        let response = modal.show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new(t!("tray.hint_title")).size(16.0).strong());
+            ui.add_space(2.0);
+            for key in ["tray.hint_running", "tray.hint_open", "tray.hint_exit"] {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("•").color(MUTED));
+                    ui.add(egui::Label::new(t!(key)).wrap());
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                hide = ui.button(t!("tray.hint_hide")).clicked();
+                exit = ui.button(t!("tray.hint_quit")).clicked();
+            });
+        });
+        if hide {
+            self.gate.accept_hint();
+            self.hide_to_tray(ctx);
+        } else if exit {
+            self.gate.quit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if response.should_close() {
+            self.gate.dismiss_hint();
         }
     }
 
@@ -522,14 +731,25 @@ fn start_trim(controls: &mut Controls, targets: Vec<AppUsage>) {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    /// Runs every pass, also while the window is hidden in the notification
+    /// area (then `ui` is not called), so samples keep feeding the history
+    /// and the icon's clicks are handled.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.drain_samples() {
             self.update_close();
+            if let Some(t) = &self.tray {
+                t.set_tip(&self.tray_tip());
+            }
         }
         if let Some(report) = self.controls.trimming.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.controls.last_trim = Some(report);
             self.controls.trimming = None;
         }
+        self.handle_close(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.frames = self.frames.saturating_add(1);
         // Keeps the "updated N s ago" label ticking between samples.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
 
@@ -542,12 +762,13 @@ impl eframe::App for App {
         if let (Some(run), Some(snap)) = (self.controls.last_discard.as_mut(), self.latest.as_ref()) {
             measure_discard(run, &browsers, snap);
         }
-        let Self { latest, history, range, filter, started, lang, controls, browser_switch, tree, journal, .. } = self;
+        let Self { latest, history, range, filter, started, lang, controls, browser_switch, tree, journal, gate, .. } =
+            self;
 
         let (picked, open_journal) = egui::Panel::top("header")
             .frame(Frame::new().fill(theme::BG).inner_margin(Margin::symmetric(20, 14)))
             .show_separator_line(false)
-            .show(ui, |ui| header(ui, latest.as_ref(), *lang, lowered, browser_switch, journal))
+            .show(ui, |ui| header(ui, latest.as_ref(), *lang, lowered, browser_switch, journal, gate))
             .inner;
         if let Some(new_lang) = picked {
             *lang = new_lang;
@@ -600,11 +821,18 @@ impl eframe::App for App {
         if self.pfn.show(ui.ctx(), frame.info().cpu_usage) {
             self.elevate.request();
         }
-        self.elevate.poll(ui.ctx());
+        if self.elevate.poll(ui.ctx()) {
+            // Restarting as administrator closes this instance for real.
+            self.gate.quit();
+        }
         self.elevate.show(ui.ctx());
+        self.tray_hint(ui.ctx());
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(t) = &self.tray {
+            t.hide();
+        }
         lock(&self.governor).restore_all();
         // The record of a normal exit, when the journal is on.
         self.journal.finish(self.latest.as_ref().map(|s| &s.record), JOURNAL_EXIT_WAIT);
@@ -615,6 +843,9 @@ impl eframe::App for App {
         storage.set_string(RANGE_KEY, self.range.code().to_owned());
         let on = self.journal_kept.unwrap_or_else(|| self.journal.enabled());
         storage.set_string(JOURNAL_KEY, if on { "on" } else { "off" }.to_owned());
+        let (tray_on, hinted) = self.tray_kept.unwrap_or((self.gate.enabled, self.gate.hinted));
+        storage.set_string(TRAY_KEY, if tray_on { "on" } else { "off" }.to_owned());
+        storage.set_string(TRAY_HINT_KEY, if hinted { "yes" } else { "no" }.to_owned());
     }
 }
 
@@ -672,6 +903,7 @@ fn header(
     lowered: usize,
     switch: &mut BrowserSwitch,
     journal: &Journal,
+    gate: &mut Gate,
 ) -> (Option<Lang>, bool) {
     let mut picked = lang;
     let mut open_journal = false;
@@ -691,6 +923,8 @@ fn header(
             browser_switch(ui, switch);
             ui.add_space(8.0);
             open_journal = journal_switch(ui, journal);
+            ui.add_space(8.0);
+            ui.checkbox(&mut gate.enabled, t!("tray.toggle")).on_hover_text(t!("tray.toggle_help"));
             ui.add_space(8.0);
             if lowered > 0 {
                 ui.label(RichText::new(t!("status.lowered", count = lowered)).size(12.0).color(AMBER));

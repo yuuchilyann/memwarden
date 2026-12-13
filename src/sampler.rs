@@ -13,6 +13,7 @@ use crate::classify::{self, AppUsage};
 use crate::composition::{self, Composition};
 use crate::growth;
 use crate::pagefile::{self, PageFiles};
+use crate::pooltag::{self, PoolTags};
 use crate::priority::Governor;
 use crate::process::{self, Collector};
 use crate::system::{self, PageCounters, SystemMemory};
@@ -25,6 +26,11 @@ pub struct Snapshot {
     /// `None` when the settings cannot be read.
     pub pagefile: Option<PageFiles>,
     pub composition: Composition,
+    /// Kernel pool by tag, read every `pooltag::INTERVAL` (the same reading
+    /// is shared by the snapshots in between). The error is the NTSTATUS.
+    pub pool: Result<Arc<PoolTags>, i32>,
+    /// Time since Windows started.
+    pub uptime: Duration,
 }
 
 /// Starts sampling every `interval`; the UI is woken after each new snapshot.
@@ -40,6 +46,9 @@ pub fn spawn(ctx: egui::Context, interval: Duration, governor: Arc<Mutex<Governo
             // Neither changes while running: open the counters once, read the installed RAM once.
             let mut counters = PageCounters::open();
             let installed = system::installed_memory();
+            let mut pool_reader = pooltag::Reader::default();
+            let mut pool_tracker = pooltag::Tracker::default();
+            let mut pool: Option<(Instant, Result<Arc<PoolTags>, i32>)> = None;
             loop {
                 if let (Ok(sys), Ok(procs)) = (system::query(), collector.list()) {
                     let now = Instant::now();
@@ -57,7 +66,13 @@ pub fn spawn(ctx: egui::Context, interval: Duration, governor: Arc<Mutex<Governo
                     };
                     let composition =
                         composition::compose(&classify::residents(&procs), &inputs, composition::TOP_PROGRAMS);
-                    let snap = Snapshot { taken: now, sys, apps, denied, pagefile, composition };
+                    if pool.as_ref().is_none_or(|(read, _)| now.duration_since(*read) >= pooltag::INTERVAL) {
+                        let tags = pool_reader.read().map(|usage| Arc::new(pool_tracker.update(&usage, now)));
+                        pool = Some((now, tags));
+                    }
+                    let pool = pool.as_ref().map_or(Err(0), |(_, tags)| tags.clone());
+                    let uptime = system::uptime();
+                    let snap = Snapshot { taken: now, sys, apps, denied, pagefile, composition, pool, uptime };
                     if tx.send(snap).is_err() {
                         break; // UI closed
                     }

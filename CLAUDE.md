@@ -13,6 +13,9 @@ Key rules (details in HANDOFF.md):
   Only `elevate.rs` may start a program: memwarden's own executable with `runas`, only after the user confirms
   in the restart dialog, passing only `--after <pid>:<start>`; it starts nothing else. At startup it waits (with a
   timeout) only for that previous memwarden instance, opened with `SYNCHRONIZE` through `process::open_instance`.
+  `pooltag.rs` (pool tag totals via `NtQuerySystemInformation`) and `driverscan.rs` (reads `System32\drivers\*.sys` and their
+  version resources, only when the user presses the button, on a background thread) are read-only: they never load, unload or
+  change a driver or service, open no process, need no administrator rights, and keep results in memory only.
   Open processes through `process::open_instance` (checks PID + start time); elsewhere use `PROCESS_QUERY_LIMITED_INFORMATION` only.
 - Every user-visible string goes into all four `locales/*.yml` files.
 - Never display, log or persist process command lines.

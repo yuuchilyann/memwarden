@@ -23,6 +23,7 @@ use crate::integration::{self, Integration};
 use crate::pagefile;
 use crate::pfnmap;
 use crate::pfnview::PfnView;
+use crate::poolview::PoolView;
 use crate::priority::Governor;
 use crate::process::Instance;
 use crate::proctree;
@@ -62,6 +63,8 @@ pub struct App {
     tree: TreeState,
     /// The physical page map window and its scan, if open.
     pfn: PfnView,
+    /// The kernel pool by driver window and its driver scan, if open.
+    pool: PoolView,
     /// "Restart as administrator": confirmation and the UAC prompt's outcome.
     elevate: ElevateDialog,
 }
@@ -360,6 +363,7 @@ impl App {
             controls: Controls::default(),
             tree: TreeState::default(),
             pfn: PfnView::new(),
+            pool: PoolView::new(),
             elevate: ElevateDialog::new(),
         }
     }
@@ -533,6 +537,7 @@ impl eframe::App for App {
 
         let mut actions = Vec::new();
         let mut open_map = false;
+        let mut open_pool = false;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG).inner_margin(Margin { left: 20, right: 20, top: 0, bottom: 18 }))
             .show(ui, |ui| {
@@ -540,7 +545,7 @@ impl eframe::App for App {
                     ui.centered_and_justified(|ui| ui.spinner());
                     return;
                 };
-                kpi_row(ui, snap);
+                open_pool = kpi_row(ui, snap);
                 open_map = composition_card(ui, &snap.composition);
                 if snap.sys.commit_pct() >= CRITICAL_PCT {
                     commit_alert(ui, snap);
@@ -563,6 +568,11 @@ impl eframe::App for App {
         if open_map {
             self.pfn.open();
         }
+        if open_pool {
+            self.pool.open();
+        }
+        let latest = self.latest.as_ref();
+        self.pool.show(ui.ctx(), latest.map(|s| &s.pool), latest.map_or(Duration::ZERO, |s| s.uptime));
         if self.pfn.show(ui.ctx(), frame.info().cpu_usage) {
             self.elevate.request();
         }
@@ -687,14 +697,33 @@ fn browser_switch(ui: &mut Ui, s: &mut BrowserSwitch) {
 
 /// The whole card shows `help` on hover; the ⓘ after the title hints at it.
 /// Its text is not selectable, so hovering shows the arrow, not a text cursor.
-fn kpi(ui: &mut Ui, title: &str, help: &str, value: String, detail: &str, meter_value: Option<(f64, Color32)>) {
+/// `button` (label, hover text) adds a small button at the right of the
+/// title; returns whether it was clicked.
+fn kpi(
+    ui: &mut Ui,
+    title: &str,
+    help: &str,
+    value: String,
+    detail: &str,
+    meter_value: Option<(f64, Color32)>,
+    button: Option<(&str, &str)>,
+) -> bool {
     let text = |ui: &mut Ui, text: RichText| ui.add(egui::Label::new(text).selectable(false));
+    let mut clicked = false;
+    let mut on_button = false;
     card(ui, false, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             text(ui, RichText::new(title).size(13.0).color(MUTED));
             text(ui, RichText::new("ⓘ").size(12.0).color(MUTED)).on_hover_cursor(egui::CursorIcon::Help);
+            if let Some((label, hover)) = button {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.add(egui::Button::new(RichText::new(label).size(12.0)).small()).on_hover_text(hover);
+                    clicked = r.clicked();
+                    on_button = r.hovered();
+                });
+            }
         });
         text(ui, RichText::new(value).size(28.0).strong());
         text(ui, RichText::new(detail).size(12.5).color(MUTED));
@@ -708,10 +737,16 @@ fn kpi(ui: &mut Ui, title: &str, help: &str, value: String, detail: &str, meter_
     // The column holds only this card, so its rect is the card's. Sibling
     // columns share a scope id, so the title keeps the four cards' ids apart.
     let id = ui.scope_id().with(("kpi_help", title));
-    ui.interact(ui.min_rect(), id, Sense::hover()).on_hover_text(help);
+    let card = ui.interact(ui.min_rect(), id, Sense::hover());
+    // Over the button, only the button's own hover text.
+    if !on_button {
+        card.on_hover_text(help);
+    }
+    clicked
 }
 
-fn kpi_row(ui: &mut Ui, snap: &Snapshot) {
+/// Returns whether the kernel pool by driver window was asked for.
+fn kpi_row(ui: &mut Ui, snap: &Snapshot) -> bool {
     let s = &snap.sys;
     ui.columns(4, |cols| {
         let phys = s.phys_pct();
@@ -722,6 +757,7 @@ fn kpi_row(ui: &mut Ui, snap: &Snapshot) {
             fmt_bytes(s.phys_used()),
             &t!("kpi.physical.detail", total = fmt_bytes(s.phys_total), pct = format!("{phys:.0}")),
             Some((phys / 100.0, theme::level_color(phys))),
+            None,
         );
         let commit = s.commit_pct();
         kpi(
@@ -731,6 +767,7 @@ fn kpi_row(ui: &mut Ui, snap: &Snapshot) {
             fmt_bytes(s.commit_total),
             &t!("kpi.commit.detail", limit = fmt_bytes(s.commit_limit), pct = format!("{commit:.0}")),
             Some((commit / 100.0, theme::level_color(commit))),
+            None,
         );
         kpi(
             &mut cols[2],
@@ -739,6 +776,7 @@ fn kpi_row(ui: &mut Ui, snap: &Snapshot) {
             fmt_bytes(s.phys_avail),
             &t!("kpi.available.detail", cache = fmt_bytes(s.system_cache)),
             Some((s.phys_avail as f64 / s.phys_total as f64, BLUE)),
+            None,
         );
         kpi(
             &mut cols[3],
@@ -747,8 +785,9 @@ fn kpi_row(ui: &mut Ui, snap: &Snapshot) {
             fmt_bytes(s.kernel_paged + s.kernel_nonpaged),
             &t!("kpi.kernel.detail", paged = fmt_bytes(s.kernel_paged), nonpaged = fmt_bytes(s.kernel_nonpaged)),
             None,
-        );
-    });
+            Some((&t!("pooltag.open"), &t!("pooltag.open_help"))),
+        )
+    })
 }
 
 /// Commit card explanation plus what the page file settings allow.

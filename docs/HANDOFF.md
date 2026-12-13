@@ -1,6 +1,6 @@
 # memwarden 接手文件
 
-最後更新：2026-12-12 · 版本 0.1.0
+最後更新：2026-12-13 · 版本 0.1.0
 
 開發進度與下一步請見 [PLAN.md](PLAN.md)。
 
@@ -98,9 +98,13 @@ sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
                   foreground)     │              update_close()：每次新取樣後
   growth::Tracker::update(apps)   │
   pagefile::query()               │                close::blocker / Closing::poll（在 UI 執行緒）
-  PageCounters::read()            │
-  composition::compose(          ─┘
-    classify::residents(procs), …)
+  PageCounters::read()            │                PoolView::show(snap.pool, snap.uptime)
+  composition::compose(           │
+    classify::residents(procs), …)│
+  每 60 秒（啟動時立即）：        │
+    pooltag::Reader::read()       │
+    → pooltag::Tracker::update   ─┘  （前 30 名 ∪ 成長前 10 名，Arc 共用到下次讀取）
+  system::uptime()（GetTickCount64）
 ```
 
 ```
@@ -128,6 +132,19 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
 ```
 
 實體分頁地圖的結果（`PfnMap`）只放在 `PfnView` 裡，關閉視窗或結束時丟棄，不寫檔、不記錄。
+
+```
+UI 執行緒                                   driverscan 執行緒（使用者按「找出可能來源」時才啟動，同時只有一個）
+  kpi_row「核心集區」卡片「依驅動程式查看…」    scan_dir(System32\drivers, 表格中的 tag)
+  → PoolView（egui 視窗）                        只列 *.sys（不遞迴）→ 每個檔案以 1 MB 區塊比對全部 tag
+      表格：snap.pool 的列（依合計／依成長）◀─mpsc─ → 有符合的檔案才讀版本資源（公司、描述）
+      Running::poll、Progress（原子計數）            → 每個 tag 最多 3 個檔名 + 總數 + 是否全是 Microsoft
+```
+
+`pooltag::Tracker` 記住每個 tag 第一次看到的時間與用量（本機約 4 千個 tag），只在記憶體中。
+`Snapshot.pool` 是 `Result<Arc<PoolTags>, i32>`（錯誤是 NTSTATUS），每 60 秒才換新的一份，之間的取樣共用同一個 `Arc`。
+`PoolTags`、`TagRow` 可直接以 serde 序列化（tag 序列化成文字，非可列印位元組與反斜線寫成 `\xNN`），給 M11 的紀錄使用；
+`Snapshot.uptime` 是開機後時間（`GetTickCount64`）。驅動程式掃描的結果（`DriverScan`）只放在 `PoolView` 裡，關閉視窗即丟棄。
 
 ```
 舊的 memwarden（一般權限）                         新的 memwarden（系統管理員）
@@ -159,6 +176,9 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
 | `src/pfnmap.rs` | 實體分頁地圖的掃描（唯讀，背景執行緒）：唯一啟用 `SeProfileSingleProcessPrivilege`（自己的 token，只在掃描期間）與使用 Superfetch 查詢的模組；登錄 RAM 範圍（一般權限）；是否以系統管理員執行 |
 | `src/pfnview.rs` | 實體分頁地圖視窗（egui `Window`）：一般權限畫登錄輪廓；掃描按鈕與進度；用途／單一程式兩種檢視；滑鼠停留顯示位址與前 5 名；`MEMWARDEN_PFNMAP_VERIFY` 只供驗證腳本使用 |
 | `src/elevate.rs` | 以系統管理員身分重新啟動：唯一會啟動程式的模組（只有 memwarden 自己的執行檔、`runas`、使用者在對話框確認後）；`--after <pid>:<start>` 參數解析（未知參數忽略、格式錯誤不採用）；新實例啟動時等待舊實例結束（只等同一映像名稱的那個實例，逾時照常開啟）；UAC 取消與其他錯誤回報給對話框 |
+| `src/pooltag.rs` | 核心集區依 pool tag（唯讀）：`NtQuerySystemInformation(SystemPoolTagInformation = 22)`（一般權限，緩衝區不足依回傳長度重試）、x64 結構解析（純函式）、每個 tag 自 memwarden 第一次看到後的變化與每小時速率（滿 30 分鐘才有）、前 30 名 ∪ 成長前 10 名；`Tag` 以文字序列化 |
+| `src/driverscan.rs` | 找出 pool tag 的可能來源（唯讀，背景執行緒，使用者按下才執行，同時只有一個）：讀 `%SystemRoot%\System32\drivers\*.sys`（不遞迴）比對位元組、`GetFileVersionInfoW`／`VerQueryValueW` 讀公司與描述；每個 tag 最多 3 個檔名（其他公司優先）、總數、是否全是 Microsoft |
+| `src/poolview.rs` | 「核心集區依驅動程式」視窗（egui `Window`）：摘要（開機後時間、非分頁／分頁合計、tag 數、觀察時間）、依合計／依成長排序、掃描按鈕與進度、表格與 ⓘ 說明；`MEMWARDEN_POOLTAG_VERIFY` 只供驗證截圖使用 |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
 | `src/trim.rs` | 修剪長時間閒置程式的工作集，在背景執行緒進行並回報實際移出量（M5） |
@@ -217,6 +237,10 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
   不啟動其他程式、不讀其他程序的命令列、不轉交環境變數。新實例只等待同一映像名稱且 PID + 啟動時間相符的舊實例，
   經 `process::open_instance` 以 `SYNCHRONIZE` 開啟（打不開時改看系統程序清單），最多 10 秒。
   成功後舊實例以 `ViewportCommand::Close` 走正常結束流程（`on_exit` 還原降低的優先權、`save` 寫入設定），不直接 `process::exit`。
+  `pooltag.rs` 只以 `NtQuerySystemInformation(SystemPoolTagInformation)` 讀取 pool tag 的用量（一般權限、唯讀，sampler 每 60 秒一次）；
+  `driverscan.rs` 只在使用者按「找出可能來源」後，在背景執行緒以一般檔案讀取開啟 `System32\drivers` 裡的 `.sys` 檔，
+  並以 `GetFileVersionInfoW`（以資料方式對應檔案）讀版本資源。兩者都不載入、卸載、修改任何驅動程式或服務，不開啟其他程序，
+  不需要也不要求系統管理員；memwarden 無法釋放核心集區，介面只指出可能來源。
 - **i18n**：使用者看得到的字串一律加入四個 `locales/*.yml`，用 `t!("key", name = value)`。
   鍵名用「區塊.項目」（例如 `kpi.commit.title`）。
   翻譯在編譯期內嵌，**只改 `.yml` 不會觸發重新編譯**，介面會顯示鍵名；改完先 `touch src/main.rs`
@@ -231,6 +255,7 @@ UI 執行緒                                   pfnmap 執行緒（使用者按�
   - 登錄只由 `integration.rs` 在使用者勾選「瀏覽器整合」時寫入 HKCU 的兩個 Native Messaging 機碼，取消勾選即刪除；
     其他模組與 host 都不寫登錄。
   - 實體分頁地圖的掃描結果只在記憶體中，關閉視窗或結束時丟棄，不寫檔、不記錄；程序名稱只顯示在畫面上。
+  - pool tag 的起始值與驅動程式掃描結果同樣只在記憶體中（掃描結果關閉視窗即丟棄），不寫檔、不記錄。
   - 本機只寫入三個檔案：UI 設定（`%APPDATA%\memwarden`，由 eframe 管理）、啟用瀏覽器整合時的
     host 資訊清單（`%LOCALAPPDATA%\memwarden\com.memwarden.host.json`），與還原紀錄檔
     （`%LOCALAPPDATA%\memwarden\lowered-priorities.txt`，只有數字，沒有降低任何程式時會刪除）。
@@ -257,14 +282,17 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 107 項 + host 10 項），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 122 項 + host 10 項，另有 6 項 `#[ignore]` 實機診斷），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
    純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
    `composition.rs` 前 N 名加「其他」、負餘數夾成 0、總和等於總量、無計數器時的合併段、`proctree.rs` 程序樹、`activity.rs` 狀態轉換、`bridge.rs` 訊息處理、
    `close.rs` 建議條件與結果判定、`pagefile.rs` 設定解析與最大值、`growth.rs` 底線彙總與成長判定、
    `pfnlayout.rs` Superfetch 結構與登錄 `CM_RESOURCE_LIST`（本機實際值）、`pfngrid.rs` 分頁歸類、格子彙總、擁有者比對、色階、
-   `pfnview.rs` 數字格式與 4,096 格的 Mesh 建立耗時、`elevate.rs` 的 `--after` 解析與輪詢等待（逾時、結束、清單讀不到）。
+   `pfnview.rs` 數字格式與 4,096 格的 Mesh 建立耗時、`elevate.rs` 的 `--after` 解析與輪詢等待（逾時、結束、清單讀不到）、
+   `pooltag.rs` 合成位元組解析（多筆、空清單、長度不足與溢位的筆數）、tag 文字往返與序列化、變化與速率（30 分鐘門檻）、前 N 名聯集、
+   `driverscan.rs` 跨 1 MB 區塊邊界的比對、暫存目錄假 .sys 檔（多 tag、上限 3 個、不讀子資料夾與其他副檔名、無版本資源）、
+   「Windows 元件」判定與排序、實際讀 `ntfs.sys` 的版本資源，`poolview.rs` 大小／正負號／時間格式。
    `elevate.rs` 的等待測試以測試執行檔自己再啟動一次當作「舊實例」（同一映像名稱，`MEMWARDEN_TEST_ELEVATE_SLEEP` 讓它睡 30 秒），
    確認逾時、結束後立即返回、不等自己、不等其他映像（`cmd.exe`）的程序。`pfnmap.rs` 的一般測試只讀登錄並確認一般權限下拒絕掃描。
    會呼叫 Win32 的測試只操作測試自己啟動的子程序：`priority.rs`、`trim.rs`（`cmd.exe`），
@@ -282,7 +310,15 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    要展開程序樹等需要點擊的畫面，可對自己啟動的 memwarden 視窗（依 PID 取 `MainWindowHandle`）`PostMessage`
    `WM_MOUSEMOVE` + `WM_LBUTTONDOWN/UP`（client 座標）；只移動滑鼠並等 2–3 秒也能讓懸停說明出現在截圖中。
    文字輸入要送 `WM_KEYDOWN/UP`（winit 由按鍵產生文字），另外送 `WM_CHAR` 會重複輸入。
-3. 音訊偵測可對真實系統執行診斷：`cargo test audio -- --ignored --nocapture`（印出正在播放／錄音的 PID）。
+3. 核心集區依驅動程式：`cargo test --release pooltag_on -- --ignored --nocapture` 讀 10 次 pool tag 並印出耗時、自身私有記憶體前後、
+   前 10 名與 tag 合計對 `GetPerformanceInfo` 的分頁／非分頁集區（同一數量級即通過）；`cargo test --release driverscan_on -- --ignored --nocapture`
+   實際掃描 `System32\drivers` 找 `GWGD`、`GVM_` 等並印出耗時。視窗截圖用 `MEMWARDEN_POOLTAG_VERIFY`（逗號分隔：`open` 啟動時開視窗、
+   `scan` 再開始掃描、`growth` 依成長排序；視窗固定在 (40, 40)，沒有設定時介面行為不變），截圖放 `reports\pooltag\`：
+   ```powershell
+   $env:MEMWARDEN_POOLTAG_VERIFY = "scan"; .\scripts\capture-window.ps1 -Exe .\target\debug\memwarden.exe -OutDir .\reports\pooltag -Langs zh-TW,en,ja,ko -WaitSeconds 30; Remove-Item Env:MEMWARDEN_POOLTAG_VERIFY
+   ```
+   偵錯版掃描約 6–9 秒，`-WaitSeconds` 要留足；每小時速率要 `-WaitSeconds 1900` 以上才會出現。
+   音訊偵測可對真實系統執行診斷：`cargo test audio -- --ignored --nocapture`（印出正在播放／錄音的 PID）。
    虛擬機程序：`cargo test vm_processes -- --ignored --nocapture`（以目前權限印出虛擬機類別各程序的私有記憶體、工作集、
    是否取自系統程序清單，以及「無法讀取」的數量），可和 `Get-Process vmmem*,vmwp,vmcompute,vmms,wslservice` 對照。
    `process.rs` 的 `real_list_matches_get_process_times` 以本程序檢查系統程序清單的啟動時間位置，
@@ -389,6 +425,18 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
   - 格數固定 4,096（64×64），32 GB 時每格約 8 MB。更細的格子實測只會變成雜訊（私有分頁平均每段只連續約 1.3 頁）。
   - 一般權限只能從登錄 `HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory` 讀 RAM 範圍與位址空洞。
   - 掃描本身約 1.9 秒（評估時），批次緩衝區 1.5 MB；格子與程式統計估計數 MB，關閉視窗即釋放。
+- 核心集區依驅動程式（`pooltag.rs`、`driverscan.rs`、`poolview.rs`）：
+  - `SystemPoolTagInformation` 的 `SYSTEM_POOLTAG` 結構不在 Windows SDK 中，版面取自公開的研究資料，只在開發機（x64 Windows 11
+    build 26300）驗證，只支援 x64。查詢被拒時視窗顯示「無法讀取」與 NTSTATUS，不影響其他功能。
+  - tag 的合計比 `GetPerformanceInfo` 的分頁／非分頁集區小（12-13 實測分頁 926 MB 對 1,310 MB、非分頁 1,181 MB 對 1,368 MB），
+    集區的管理資料等不一定記在 tag 下；卡片與視窗摘要的數字因此不同，ⓘ 說明有寫。
+  - 「變化」與速率只能從 memwarden 啟動後算起；開機後已累積的部分要看合計與開機後時間判斷（跨重開機比較是 M11）。
+  - 可能來源是位元組比對：常見位元組會誤判（例如 `Thre` 出現在含 "Thread" 字串的檔案，`File` 符合 204 個檔案），同一個 tag
+    也可能由多個驅動程式共用。只掃 `System32\drivers` 第一層：Windows 核心本身（`ntoskrnl.exe` 的 `Mm*`、`Cc*` 等）與從 `DriverStore`
+    直接載入的驅動程式（例如顯示卡的 `NVRM`）找不到來源，顯示「找不到」並在懸停說明原因。
+  - 檔案描述來自版本資源，`GetFileVersionInfoW` 依 Windows 顯示語言載入 MUI 文字，所以 Microsoft 驅動程式的描述是 Windows 的語言，
+    不跟 memwarden 的語言切換（英文介面也可能顯示中文描述）。
+  - 掃描（503 個檔案、157 MB）發佈設定約 0.9 秒、偵錯版約 6–9 秒；每個檔案以 1 MB 區塊讀取，不整個讀進記憶體。
 - 有程式透過 UI Automation 讀取 memwarden 的介面時（eframe 的 `accesskit`；例如輔助工具、會讀取其他視窗的 AI
   或翻譯工具），memwarden 的私有記憶體會隨讀取次數增加（實測每 2 秒讀一次約 +3 MB／分），對方結束或釋放後歸還。
   量測自身占用時要確認沒有這類程式（`Get-Process -Id <pid> -Module` 出現 `uiautomationcore.dll` 表示曾被讀取）。

@@ -6,7 +6,7 @@ use windows::Win32::System::Performance::{
 };
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{
-    GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    GetPhysicallyInstalledSystemMemory, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::core::PCWSTR;
 
@@ -64,6 +64,11 @@ pub fn installed_memory() -> Option<u64> {
     let mut kb = 0u64;
     unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) }.ok()?;
     (kb > 0).then_some(kb * 1024)
+}
+
+/// Time since Windows started (sleep and hibernation included).
+pub fn uptime() -> std::time::Duration {
+    std::time::Duration::from_millis(unsafe { GetTickCount64() })
 }
 
 /// Sizes of the page lists and the resident paged pool, in bytes.

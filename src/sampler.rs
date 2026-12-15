@@ -56,7 +56,7 @@ pub fn spawn(
             let mut counters = PageCounters::open();
             let installed = system::installed_memory();
             let mut pool_reader = pooltag::Reader::default();
-            let mut pool_tracker = pooltag::Tracker::default();
+            let mut pool_tracker = pooltag::Tracker::from_env();
             let mut pool: Option<(Instant, Result<Arc<PoolTags>, i32>)> = None;
             loop {
                 if let (Ok(sys), Ok(procs)) = (system::query(), collector.list()) {

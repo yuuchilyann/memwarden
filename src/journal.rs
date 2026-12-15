@@ -476,7 +476,7 @@ pub fn group_boots(entries: &[Entry]) -> Vec<Boot> {
     for (i, e) in entries.iter().enumerate() {
         let same = i > 0 && {
             let prev = &entries[i - 1];
-            (e.boot - prev.boot).abs() <= SAME_BOOT && e.uptime >= prev.uptime
+            same_boot((prev.boot, prev.uptime), (e.boot, e.uptime))
         };
         match boots.last_mut() {
             Some(b) if same => b.range.end = i + 1,
@@ -484,6 +484,12 @@ pub fn group_boots(entries: &[Entry]) -> Vec<Boot> {
         }
     }
     boots
+}
+
+/// Whether a record (boot time, uptime) follows the one before on the same
+/// boot: boot times within `SAME_BOOT` and the uptime not going back.
+fn same_boot(prev: (i64, u64), next: (i64, u64)) -> bool {
+    (next.0 - prev.0).abs() <= SAME_BOOT && next.1 >= prev.1
 }
 
 /// Whether a boot is the one that is running now (boot time `now_boot`).
@@ -500,6 +506,114 @@ pub fn default_selection(boots: &[Boot], now_boot: i64) -> Option<usize> {
         Some(b) => Some(b.range.end - 1),
         None => boots.iter().find(|b| is_current(b, now_boot)).or(boots.last()).map(|b| b.range.start),
     }
+}
+
+// ---------- one tag across records ----------
+
+/// One record's figures for the curve of a single tag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesPoint {
+    /// Seconds since 1970 (UTC).
+    pub time: i64,
+    /// Index into `TagSeries::boots`.
+    pub boot: usize,
+    /// Paged plus nonpaged pool of the tag; `None` when the tag was not
+    /// among the record's `TOP_TAGS`.
+    pub value: Option<u64>,
+    /// For reference: Memory Compression, nonpaged and paged pool.
+    pub compression: Option<u64>,
+    pub nonpaged_pool: u64,
+    pub paged_pool: u64,
+}
+
+/// A boot in a `TagSeries`: where its points start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeriesBoot {
+    pub boot_local: String,
+    pub first: usize,
+}
+
+/// One tag through every record of the journal, oldest first. Only these
+/// figures are taken from the records; the window drops it when closed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagSeries {
+    pub tag: Option<Tag>,
+    pub points: Vec<SeriesPoint>,
+    pub boots: Vec<SeriesBoot>,
+    /// Lines that were not a record this version can read.
+    pub skipped: usize,
+    /// The UTC offset of the newest record, in seconds, for time labels.
+    pub offset: i64,
+}
+
+impl TagSeries {
+    /// Records that held the tag.
+    pub fn present(&self) -> usize {
+        self.points.iter().filter(|p| p.value.is_some()).count()
+    }
+}
+
+#[derive(Deserialize)]
+struct SeriesLine {
+    v: u32,
+    time: i64,
+    local: String,
+    boot: i64,
+    boot_local: String,
+    uptime: u64,
+    paged_pool: u64,
+    nonpaged_pool: u64,
+    #[serde(default)]
+    compression: Option<u64>,
+    tags: Vec<PoolTag>,
+}
+
+/// Seconds since 1970 of a stored local time (`YYYY-MM-DD HH:MM:SS`), as if
+/// it were UTC; minus the record's `time`, that is the UTC offset.
+fn local_seconds(local: &str) -> Option<i64> {
+    let num = |r: std::ops::Range<usize>| local.get(r)?.parse::<i64>().ok();
+    let days = days_from_civil(num(0..4)?, num(5..7)?, num(8..10)?);
+    Some(days * 86_400 + num(11..13)? * 3600 + num(14..16)? * 60 + num(17..19)?)
+}
+
+/// Reads every record in `dir` and keeps, for `tag`, only the time, the
+/// boot and the tag's size (plus the reference figures). Never writes.
+pub fn tag_series(dir: &Path, tag: Tag) -> io::Result<TagSeries> {
+    let mut lines: Vec<SeriesLine> = Vec::new();
+    let mut series = TagSeries { tag: Some(tag), ..TagSeries::default() };
+    for (path, _) in journal_files(dir)? {
+        let reader = BufReader::new(fs::File::open(&path)?);
+        for text in reader.split(b'\n') {
+            let text = text?;
+            if text.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice::<SeriesLine>(&text) {
+                Ok(l) if l.v == VERSION => lines.push(SeriesLine { tags: l.tags.into_iter().filter(|t| t.tag == tag).collect(), ..l }),
+                _ => series.skipped += 1,
+            }
+        }
+    }
+    lines.sort_by_key(|l| l.time);
+    if let Some(last) = lines.last() {
+        series.offset = local_seconds(&last.local).map_or(0, |l| l - last.time);
+    }
+    let mut prev: Option<(i64, u64)> = None;
+    for l in lines {
+        if !prev.is_some_and(|p| same_boot(p, (l.boot, l.uptime))) {
+            series.boots.push(SeriesBoot { boot_local: l.boot_local, first: series.points.len() });
+        }
+        prev = Some((l.boot, l.uptime));
+        series.points.push(SeriesPoint {
+            time: l.time,
+            boot: series.boots.len() - 1,
+            value: l.tags.first().map(PoolTag::total),
+            compression: l.compression,
+            nonpaged_pool: l.nonpaged_pool,
+            paged_pool: l.paged_pool,
+        });
+    }
+    Ok(series)
 }
 
 // ---------- comparison ----------
@@ -937,9 +1051,11 @@ mod tests {
                 change: 5,
                 watched_secs: 60,
                 per_hour: Some(7),
+                trend: None,
+                history: None,
             })
             .collect();
-        let pool = PoolTags { paged: 1, nonpaged: 2, tags: 25, watched_secs: 60, rows };
+        let pool = PoolTags { paged: 1, nonpaged: 2, tags: 25, watched_secs: 60, rows, ..PoolTags::default() };
         let stamp = Stamp { unix: 1_800_000_000, offset: 8 * 3600 };
         let r = Record::build(stamp, &sys, Some(lists), &apps, &residents, Some(&pool), Duration::from_secs(3600));
         assert_eq!(r.programs.len(), TOP_PROGRAMS);
@@ -975,6 +1091,118 @@ mod tests {
 
         let back: Record = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
+    }
+
+    /// A record line as M11 wrote it (format version 1, before M13). The
+    /// pool rows now carry a trend and a history in memory; neither may
+    /// reach the file.
+    const M11_LINE: &str = concat!(
+        r#"{"v":1,"kind":"interval","time":1800000000,"local":"2027-01-15 16:00:00","boot":1799996400,"#,
+        r#""boot_local":"2027-01-15 15:00:00","uptime":3600,"phys_total":34359738368,"phys_avail":12884901888,"#,
+        r#""commit":30064771072,"commit_limit":42949672960,"paged_pool":3221225472,"paged_resident":1073741824,"#,
+        r#""nonpaged_pool":2147483648,"standby":9663676416,"modified":314572800,"free":3221225472,"#,
+        r#""compression":524288000,"programs_ws":531628032,"#,
+        r#""programs":[{"name":"app.exe","category":"application","private":9437184,"private_ws":7340032}],"#,
+        r#""tags":[{"tag":"GWGD","paged":0,"nonpaged":150994944},{"tag":"smNp","paged":41943040,"nonpaged":0}]}"#
+    );
+
+    fn golden_record(pool: &PoolTags) -> Record {
+        let sys = SystemMemory {
+            phys_total: 32 << 30,
+            phys_avail: 12 << 30,
+            commit_total: 28 << 30,
+            commit_limit: 40 << 30,
+            system_cache: 4 << 30,
+            kernel_paged: 3 << 30,
+            kernel_nonpaged: 2 << 30,
+        };
+        let lists = PageLists { modified: 300 << 20, standby: 9 << 30, free: 3 << 30, paged_resident: 1 << 30 };
+        let residents = vec![
+            Resident { name: "app.exe".into(), category: Category::Application, count: 1, private_ws: 7 << 20 },
+            Resident { name: "Memory Compression".into(), category: Category::System, count: 1, private_ws: 500 << 20 },
+        ];
+        let stamp = Stamp { unix: 1_800_000_000, offset: 8 * 3600 };
+        Record::build(stamp, &sys, Some(lists), &[app("app.exe", 9 << 20)], &residents, Some(pool), Duration::from_secs(3600))
+    }
+
+    #[test]
+    fn record_line_is_unchanged() {
+        use crate::pooltag::{Trend, TrendInfo};
+        let row = |t: &[u8; 4], paged: u64, nonpaged: u64| TagRow {
+            tag: Tag(*t),
+            paged,
+            nonpaged,
+            change: 5,
+            watched_secs: 60,
+            per_hour: Some(7),
+            trend: Some(TrendInfo { trend: Trend::Rising, rise: 3 << 20, span_secs: 86_000 }),
+            history: Some(vec![1024u32; 288].into()),
+        };
+        let pool = PoolTags {
+            paged: 1,
+            nonpaged: 2,
+            tags: 2,
+            watched_secs: 60,
+            rows: vec![row(b"smNp", 40 << 20, 0), row(b"GWGD", 0, 144 << 20)],
+            history_points: 288,
+            history_tags: 2,
+            rising: 2,
+        };
+        let line = serde_json::to_string(&golden_record(&pool)).unwrap();
+        assert_eq!(line, M11_LINE);
+    }
+
+    #[test]
+    fn reads_one_tag_across_days_and_boots() {
+        let dir = temp_dir("series");
+        let t = |tag: &[u8; 4], paged: u64, nonpaged: u64| PoolTag { tag: Tag(*tag), paged, nonpaged };
+        let mut records = [
+            // Boot A: 12-13 08:00, two records.
+            record((2026, 12, 13, 21), 13 * 3600),
+            record((2026, 12, 13, 22), 14 * 3600),
+            // Same boot, next day (file 12-14): smNp not among the top tags.
+            record((2026, 12, 14, 1), 17 * 3600),
+            // Boot B: 12-14 07:00.
+            record((2026, 12, 14, 8), 3600),
+        ];
+        records[0].tags = vec![t(b"GWGD", 0, 900 << 20), t(b"smNp", 30 << 20, 4 << 20)];
+        records[1].tags = vec![t(b"smNp", 40 << 20, 4 << 20)];
+        records[2].tags = vec![t(b"GWGD", 0, 950 << 20)];
+        records[3].tags = vec![t(b"smNp", 20 << 20, 1 << 20)];
+        records[3].compression = Some(3 << 30);
+        // Written out of order; the reader sorts by time.
+        for r in [&records[1], &records[0], &records[2], &records[3]] {
+            append(&dir, r).unwrap();
+        }
+        // A bad line and one of another version are counted, not read.
+        let mut f = OpenOptions::new().append(true).open(dir.join("2026-12-14.jsonl")).unwrap();
+        writeln!(f, "garbage").unwrap();
+        let newer = serde_json::to_string(&records[3]).unwrap().replacen("\"v\":1", "\"v\":9", 1);
+        writeln!(f, "{newer}").unwrap();
+        drop(f);
+        let before: Vec<(PathBuf, Vec<u8>)> =
+            journal_files(&dir).unwrap().into_iter().map(|(p, _)| (p.clone(), fs::read(p).unwrap())).collect();
+
+        let s = tag_series(&dir, Tag(*b"smNp")).unwrap();
+        assert_eq!(s.skipped, 2);
+        assert_eq!(s.offset, 8 * 3600);
+        let values: Vec<Option<u64>> = s.points.iter().map(|p| p.value).collect();
+        assert_eq!(values, [Some(34 << 20), Some(44 << 20), None, Some(21 << 20)]);
+        assert_eq!(s.points.iter().map(|p| p.boot).collect::<Vec<_>>(), [0, 0, 0, 1]);
+        assert_eq!(s.boots.len(), 2);
+        assert_eq!(s.boots[1], SeriesBoot { boot_local: "2026-12-14 07:00:00".into(), first: 3 });
+        assert_eq!(s.points[3].compression, Some(3 << 30));
+        assert_eq!(s.points[0].nonpaged_pool, 1 << 30);
+        assert_eq!(s.present(), 3);
+        // Nothing was written.
+        for (path, bytes) in before {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        // A tag that never appears: points, all gaps.
+        assert_eq!(tag_series(&dir, Tag(*b"None")).unwrap().present(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+        // A missing folder is an empty series.
+        assert!(tag_series(&dir, Tag(*b"smNp")).unwrap().points.is_empty());
     }
 
     #[test]

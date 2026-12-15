@@ -1,6 +1,6 @@
 # memwarden 接手文件
 
-最後更新：2026-12-13 · 版本 0.1.0
+最後更新：2026-12-15 · 版本 0.2.0
 
 開發進度與下一步請見 [PLAN.md](PLAN.md)。
 
@@ -103,7 +103,8 @@ sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
     classify::residents(procs), …)│
   每 60 秒（啟動時立即）：        │
     pooltag::Reader::read()       │
-    → pooltag::Tracker::update   ─┘  （前 30 名 ∪ 成長前 10 名，Arc 共用到下次讀取）
+    → pooltag::Tracker::update   ─┘  （前 30 名 ∪ 成長前 10 名 ∪ 持續增長前 10 名，Arc 共用到下次讀取；
+       每第 5 次讀取記一點趨勢歷史）
   system::uptime()（GetTickCount64）
   journal::Record::build（每次取樣，放進 Snapshot.record）
   Feed::offer：保存紀錄開啟且到期時 ──mpsc──▶ journal 執行緒 append（%LOCALAPPDATA%\memwarden\journal）
@@ -144,6 +145,11 @@ UI 執行緒                                   driverscan 執行緒（使用者�
 ```
 
 `pooltag::Tracker` 記住每個 tag 第一次看到的時間與用量（本機約 4 千個 tag），只在記憶體中。
+M13 起它也保留趨勢歷史：每第 5 次讀取（約 5 分鐘）記一點，每個 tag 最多 288 點（24 小時，`VecDeque<u32>`，單位 KB），
+只為在某一點達到 1 MB 的 tag 建立（本機 2026-12-15 有 182 個），之後縮小或消失（記 0）仍繼續記。每次記點時以 `classify`（四段最低／最高點）
+重算各 tag 的 `Trend`。`TagRow.trend`／`TagRow.history`（`Arc<[u32]>`，到下一點前共用同一份，快照不複製點）與
+`PoolTags.history_points`／`history_tags`／`rising` 都標 `#[serde(skip)]`，所以 M11 的紀錄格式不變（`journal.rs` 的
+`record_line_is_unchanged` 以 M13 前產生的一行逐字比對）。
 `Snapshot.pool` 是 `Result<Arc<PoolTags>, i32>`（錯誤是 NTSTATUS），每 60 秒才換新的一份，之間的取樣共用同一個 `Arc`。
 `PoolTags`、`TagRow` 可直接以 serde 序列化（tag 序列化成文字，非可列印位元組與反斜線寫成 `\xNN`），給 M11 的紀錄使用；
 `Snapshot.uptime` 是開機後時間（`GetTickCount64`）。驅動程式掃描的結果（`DriverScan`）只放在 `PoolView` 裡，關閉視窗即丟棄。
@@ -158,7 +164,9 @@ UI 執行緒                                    journal-read 執行緒（開啟�
   標題列「保存紀錄」→ Journal::set_enabled      load_index：每行只解析開頭欄位 → Index
   「紀錄與比較…」→ JournalView                ─▶ group_boots → default_selection
       選一筆 → read_record（只讀那一行）
-      compare(當時, Snapshot.record) 
+      compare(當時, Snapshot.record)              journal-tag 執行緒（在 pool tag 區段點一個 tag 時）
+      點 pool tag → 曲線視窗              ─────▶   tag_series(dir, tag)：每行只取時間、開機、該 tag 與參考值
+        （關閉即丟棄）                     ◀─────   → TagSeries（點、開機分界、壞行數）
   on_exit → Journal::finish（exit，最多等 2 秒）
 ```
 
@@ -216,12 +224,12 @@ UI 執行緒（eframe）                              tray 執行緒（第一次
 | `src/pfnmap.rs` | 實體分頁地圖的掃描（唯讀，背景執行緒）：唯一啟用 `SeProfileSingleProcessPrivilege`（自己的 token，只在掃描期間）與使用 Superfetch 查詢的模組；登錄 RAM 範圍（一般權限）；是否以系統管理員執行 |
 | `src/pfnview.rs` | 實體分頁地圖視窗（egui `Window`）：一般權限畫登錄輪廓；掃描按鈕與進度；用途／單一程式兩種檢視；滑鼠停留顯示位址與前 5 名；`MEMWARDEN_PFNMAP_VERIFY` 只供驗證腳本使用 |
 | `src/elevate.rs` | 以系統管理員身分重新啟動：唯一會啟動程式的模組（只有 memwarden 自己的執行檔、`runas`、使用者在對話框確認後）；`--after <pid>:<start>` 參數解析（未知參數忽略、格式錯誤不採用）；新實例啟動時等待舊實例結束（只等同一映像名稱的那個實例，逾時照常開啟）；UAC 取消與其他錯誤回報給對話框 |
-| `src/pooltag.rs` | 核心集區依 pool tag（唯讀）：`NtQuerySystemInformation(SystemPoolTagInformation = 22)`（一般權限，緩衝區不足依回傳長度重試）、x64 結構解析（純函式）、每個 tag 自 memwarden 第一次看到後的變化與每小時速率（滿 30 分鐘才有）、前 30 名 ∪ 成長前 10 名；`Tag` 以文字序列化 |
+| `src/pooltag.rs` | 核心集區依 pool tag（唯讀）：`NtQuerySystemInformation(SystemPoolTagInformation = 22)`（一般權限，緩衝區不足依回傳長度重試）、x64 結構解析（純函式）、每個 tag 自 memwarden 第一次看到後的變化與平均每小時速率（滿 30 分鐘才有）、前 30 名 ∪ 成長前 10 名 ∪ 持續增長前 10 名；`Tag` 以文字序列化。M13：趨勢歷史（5 分鐘一點、24 小時、≥ 1 MB 的 tag，只在記憶體）、趨勢判定 `classify`（純函式）；`MEMWARDEN_POOLTAG_VERIFY` 的 `history` 以合成歷史填滿（`verify_series`，`smNp` 用 12-14/15 的實際序列） |
 | `src/driverscan.rs` | 找出 pool tag 的可能來源（唯讀，背景執行緒，使用者按下才執行，同時只有一個）：讀 `%SystemRoot%\System32\drivers\*.sys`（不遞迴）比對位元組、`GetFileVersionInfoW`／`VerQueryValueW` 讀公司與描述；每個 tag 最多 3 個檔名（其他公司優先）、總數、是否全是 Microsoft |
-| `src/journal.rs` | 記憶體紀錄（M11）：唯一寫紀錄檔的模組。紀錄格式第 1 版（`Record`，只有數字、程式名稱與類別、pool tag）、本機時間與開機時間（`GetLocalTime`／`GetSystemTime` 算 UTC 位移，日期換算為純函式）、`append`（換行修補）、`clean`（只刪 `YYYY-MM-DD.jsonl` 且 30 天以上）、`delete_all`（資料夾內 `.jsonl`）、`load_index`（壞行略過並計數）、`group_boots`、`default_selection`、差異與摘要；`Journal`（開關與寫入執行緒）、`Feed`（sampler 端的到期判定）；`MEMWARDEN_JOURNAL_DIR` 只供驗證使用 |
+| `src/journal.rs` | 記憶體紀錄（M11）：唯一寫紀錄檔的模組。M13 的 `tag_series` 只讀：從全部紀錄取出單一 tag 的時間、開機分組、大小與參考值（Memory Compression、非分頁／分頁集區）。紀錄格式第 1 版（`Record`，只有數字、程式名稱與類別、pool tag）、本機時間與開機時間（`GetLocalTime`／`GetSystemTime` 算 UTC 位移，日期換算為純函式）、`append`（換行修補）、`clean`（只刪 `YYYY-MM-DD.jsonl` 且 30 天以上）、`delete_all`（資料夾內 `.jsonl`）、`load_index`（壞行略過並計數）、`group_boots`、`default_selection`、差異與摘要；`Journal`（開關與寫入執行緒）、`Feed`（sampler 端的到期判定）；`MEMWARDEN_JOURNAL_DIR` 只供驗證使用 |
 | `src/tray.rs` | 關閉時縮到通知區域（M12）：唯一呼叫 `Shell_NotifyIconW` 的模組。自己執行緒上的隱藏視窗接收圖示回呼與 `TaskbarCreated`，事件經 channel 交給 UI；memwarden 自己的圖示（資源 1，測試版沒有時用系統預設）、提示文字、右鍵選單；`Gate`：按 X 時結束／取消／隱藏與第一次說明的純邏輯 |
-| `src/journalview.rs` | 「紀錄與比較」視窗（egui `Window`）：狀態列、依開機分組的清單（新的在上，記錄清單用 `show_rows`）、當時／現在／差異的摘要一行與四個區段（系統、核心集區、程式、pool tag）、刪除全部紀錄的確認（`Modal`）；`MEMWARDEN_JOURNAL_VERIFY` 只供驗證截圖使用 |
-| `src/poolview.rs` | 「核心集區依驅動程式」視窗（egui `Window`）：摘要（開機後時間、非分頁／分頁合計、tag 數、觀察時間）、依合計／依成長排序、掃描按鈕與進度、表格與 ⓘ 說明；`MEMWARDEN_POOLTAG_VERIFY` 只供驗證截圖使用 |
+| `src/journalview.rs` | 「紀錄與比較」視窗（egui `Window`）：狀態列、依開機分組的清單（新的在上，記錄清單用 `show_rows`）、當時／現在／差異的摘要一行與四個區段（系統、核心集區、程式、pool tag）、刪除全部紀錄的確認（`Modal`）；M13：pool tag 區段點 tag 名稱開啟跨天曲線視窗（背景讀取，Painter 畫雙軸、開機分界、空白點、可切換參考線，關閉即丟棄）；`MEMWARDEN_JOURNAL_VERIFY` 只供驗證截圖使用 |
+| `src/poolview.rs` | 「核心集區依驅動程式」視窗（egui `Window`）：摘要（開機後時間、非分頁／分頁合計、tag 數、觀察時間）與趨勢摘要一句、依合計／依成長／依趨勢排序、掃描按鈕與進度、表格（含平均每小時與趨勢欄：Painter 畫的 80 × 16 小圖與判定，懸停 320 × 120 大圖與說明）與 ⓘ 說明；`MEMWARDEN_POOLTAG_VERIFY` 只供驗證截圖使用 |
 | `src/proctree.rs` | 程式內的程序樹：依 parent PID 建樹（父程序不在同一程式、PID 被重用或指向自己時為根，防循環），攤平成可見列與樹線資訊（純邏輯） |
 | `src/priority.rs` | `Governor`：降低／還原記憶體優先權、自動還原、當機還原紀錄檔（M4） |
 | `src/trim.rs` | 修剪長時間閒置程式的工作集，在背景執行緒進行並回報實際移出量（M5） |
@@ -307,7 +315,8 @@ UI 執行緒（eframe）                              tray 執行緒（第一次
   - 登錄只由 `integration.rs` 在使用者勾選「瀏覽器整合」時寫入 HKCU 的兩個 Native Messaging 機碼，取消勾選即刪除；
     其他模組與 host 都不寫登錄。
   - 實體分頁地圖的掃描結果只在記憶體中，關閉視窗或結束時丟棄，不寫檔、不記錄；程序名稱只顯示在畫面上。
-  - pool tag 的起始值與驅動程式掃描結果同樣只在記憶體中（掃描結果關閉視窗即丟棄），不寫檔、不記錄。
+  - pool tag 的起始值、趨勢歷史與驅動程式掃描結果同樣只在記憶體中（掃描結果關閉視窗即丟棄），不寫檔、不記錄。
+    單一 tag 的跨天曲線只讀紀錄檔，結果在曲線視窗或紀錄視窗關閉時丟棄。
   - 本機只寫入四類檔案：UI 設定（`%APPDATA%\memwarden`，由 eframe 管理）、啟用瀏覽器整合時的
     host 資訊清單（`%LOCALAPPDATA%\memwarden\com.memwarden.host.json`）、還原紀錄檔
     （`%LOCALAPPDATA%\memwarden\lowered-priorities.txt`，只有數字，沒有降低任何程式時會刪除），
@@ -320,7 +329,7 @@ UI 執行緒（eframe）                              tray 執行緒（第一次
     `journal.rs` 的 `builds_records_without_identifying_details` 測試檢查允許的欄位。一筆約 2.7 KB（本機實測），一天約 290 筆、約 0.8 MB。
 - **平台程式碼**：Windows API 呼叫集中在 `system.rs`、`process.rs`（及 M3 新增模組）與 `host/src/`，UI 不直接呼叫 Win32。
 - **字型**：不打包字型檔，執行時讀取 `C:\Windows\Fonts`。
-- **自身占用**：新增功能後用發佈版量測 memwarden 的私有記憶體，目標 < 160 MB（2026-12-13 M11：關閉 136.3 MB、開啟 136.7 MB、開啟並開著紀錄視窗 137.3 MB，各啟動 75 秒；M12：可見 135.2 MB、CPU 2.9%（單核心），縮到通知區域後 143.2 MB、2.3%）。
+- **自身占用**：新增功能後用發佈版量測 memwarden 的私有記憶體，目標 < 160 MB（2026-12-13 M11：關閉 136.3 MB、開啟 136.7 MB、開啟並開著紀錄視窗 137.3 MB，各啟動 75 秒；M12：可見 135.2 MB、CPU 2.9%（單核心），縮到通知區域後 143.2 MB、2.3%；2026-12-15 M13：M13 前 135.6 MB、M13 136.8 MB、開核心集區視窗並填滿 24 小時趨勢 139.7 MB，逐次差異約 ±2 MB）。
 
 ## 6. egui 0.37 API 注意事項
 
@@ -341,7 +350,7 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
 
 ## 7. 驗證方式
 
-1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 139 項 + host 10 項，另有 7 項 `#[ignore]` 實機診斷），
+1. `cargo build` 和 `cargo test` 都必須沒有錯誤與警告（目前 memwarden 152 項 + host 10 項，另有 7 項 `#[ignore]` 實機診斷），
    `cargo clippy --all-targets -- -D warnings` 也要通過（CI 會檢查）。
    CI 上略過需要互動式桌面的 `closes_a_real_window`，所以 `close.rs` 的視窗測試只在本機執行。
    純邏輯：`classify.rs` 分類與 WebView2 歸屬（含 `residents`）、`process.rs` 系統程序清單解析與虛擬機程序補值、
@@ -350,6 +359,10 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    `pfnlayout.rs` Superfetch 結構與登錄 `CM_RESOURCE_LIST`（本機實際值）、`pfngrid.rs` 分頁歸類、格子彙總、擁有者比對、色階、
    `pfnview.rs` 數字格式與 4,096 格的 Mesh 建立耗時、`elevate.rs` 的 `--after` 解析與輪詢等待（逾時、結束、清單讀不到）、
    `pooltag.rs` 合成位元組解析（多筆、空清單、長度不足與溢位的筆數）、tag 文字往返與序列化、變化與速率（30 分鐘門檻）、前 N 名聯集、
+   `pooltag.rs` 的趨勢（M13）：17.3 的驗收序列（`smNp` 實際序列 → 上下波動、線性上升加雜訊與階梯 → 持續增長、固定值與小幅雜訊 → 持平、
+   下降與消失記 0 → 減少、不足 24 點 → 資料不足、來回擺動 → 上下波動）、5 分鐘取點、288 點上限、1 MB 門檻、tag 消失記 0、快照間共用同一份點、
+   持續增長的 tag 一律列入、驗證用合成歷史；`journal.rs` 的 `record_line_is_unchanged`（M11 紀錄一行逐字相同）與 `tag_series`（多天、兩次開機、
+   空白點、壞行與其他版本計數、不改檔案），`poolview.rs` 小圖縱軸下限、降取樣與依趨勢排序。
    `driverscan.rs` 跨 1 MB 區塊邊界的比對、暫存目錄假 .sys 檔（多 tag、上限 3 個、不讀子資料夾與其他副檔名、無版本資源）、
    「Windows 元件」判定與排序、實際讀 `ntfs.sys` 的版本資源，`poolview.rs` 大小／正負號／時間格式。
    `journal.rs` 日期換算與檔名判定、紀錄的欄位限制與序列化往返、附加（含被截斷的上一行）與 30 天清理（暫存目錄、假日期）、
@@ -383,6 +396,15 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    $env:MEMWARDEN_POOLTAG_VERIFY = "scan"; .\scripts\capture-window.ps1 -Exe .\target\debug\memwarden.exe -OutDir .\reports\pooltag -Langs zh-TW,en,ja,ko -WaitSeconds 30; Remove-Item Env:MEMWARDEN_POOLTAG_VERIFY
    ```
    偵錯版掃描約 6–9 秒，`-WaitSeconds` 要留足；每小時速率要 `-WaitSeconds 1900` 以上才會出現。
+   趨勢（M13）的旗標：`history` 第一次讀取時以合成歷史填滿（所有 ≥ 1 MB 的 tag 各 288 點，依大小輪流套用持續增長、上下波動、持平、減少、
+   階梯、資料不足；`smNp` 用 12-14/15 的實際序列），`trend` 依趨勢排序，`hover=TAG`（大小寫有別）不用滑鼠直接顯示該 tag 的懸停大圖：
+   ```powershell
+   $env:MEMWARDEN_JOURNAL_DIR = "$env:TEMP\memwarden-m13-journal"; $env:MEMWARDEN_POOLTAG_VERIFY = "history,trend,hover=smNp"
+   .\scripts\capture-window.ps1 -Exe .\target\debug\memwarden.exe -OutDir .\reports\pooltag\m13-trend-hover-smNp -Langs zh-TW,en,ja,ko -WaitSeconds 25
+   Remove-Item Env:MEMWARDEN_POOLTAG_VERIFY, Env:MEMWARDEN_JOURNAL_DIR
+   ```
+   **注意**：驗證時一律設 `MEMWARDEN_JOURNAL_DIR`。使用者的 eframe 設定若勾選了「保存紀錄」，偵錯版啟動時會讀到同一份設定，
+   沒設資料夾就會把開啟那一筆寫進真正的紀錄（2026-12-15 驗證時因此多寫了 8 筆 start，見 PLAN 17.8）。
    音訊偵測可對真實系統執行診斷：`cargo test audio -- --ignored --nocapture`（印出正在播放／錄音的 PID）。
    虛擬機程序：`cargo test vm_processes -- --ignored --nocapture`（以目前權限印出虛擬機類別各程序的私有記憶體、工作集、
    是否取自系統程序清單，以及「無法讀取」的數量），可和 `Get-Process vmmem*,vmwp,vmcompute,vmms,wslservice` 對照。
@@ -422,6 +444,9 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
    .\scripts\capture-window.ps1 -Exe .\target\debug\memwarden.exe -OutDir .\reports\journal\system -Langs zh-TW,en,ja,ko -WaitSeconds 25
    Remove-Item Env:MEMWARDEN_JOURNAL_DIR, Env:MEMWARDEN_JOURNAL_VERIFY
    ```
+   跨天曲線（M13）：`curve=TAG`（大小寫有別）啟動時開啟該 tag 的曲線視窗並固定在 (70, 250)，`ref=compression`／`ref=nonpaged`／`ref=paged`
+   選參考線。要畫真實紀錄時先把 `%LOCALAPPDATA%\memwarden\journal\*.jsonl` 複製到 `reports\pooltag\journal-copy\`，再以 `MEMWARDEN_JOURNAL_DIR`
+   指向複本（`MEMWARDEN_JOURNAL_VERIFY = "open,tags,curve=smNp,ref=compression"`）。
    偵錯版開著紀錄視窗時 `-WaitSeconds 12` 有時擷到全白的畫面（剛建置完更明顯），25 秒穩定；截圖後檢查中間的像素不是白色。
    正常結束的紀錄要用 `CloseMainWindow()`（送 `WM_CLOSE`，走 `on_exit`）；`capture-window.ps1` 的 `Stop-Process` 不會寫結束那一筆。
    從 Claude desktop app 的 PowerShell 工具啟動時，紀錄實際寫在 `C:\Users\<名稱>\AppData\Local\memwarden\journal\`
@@ -526,6 +551,10 @@ eframe 必須維持 `default-features = false` 並啟用 `glow`；預設的 `wgp
   - tag 的合計比 `GetPerformanceInfo` 的分頁／非分頁集區小（12-13 實測分頁 926 MB 對 1,310 MB、非分頁 1,181 MB 對 1,368 MB），
     集區的管理資料等不一定記在 tag 下；卡片與視窗摘要的數字因此不同，ⓘ 說明有寫。
   - 「變化」與速率只能從 memwarden 啟動後算起；開機後已累積的部分要看合計與開機後時間判斷（跨重開機比較用 M11 的紀錄與比較）。
+  - 趨勢（M13）同樣從 memwarden 啟動後才累積，要 2 小時（24 點）才有判定，結束即清空；判定依點數不依時鐘，睡眠期間不讀取，
+    醒來後的點直接接在後面（時段文字是第一點到最後一點的經過時間）。只看最近 24 小時：一天內來回一次的 tag 是「上下波動」，
+    但比 24 小時更慢的洩漏可能被判成「上下波動」或「持平」，要用紀錄與比較的跨天曲線看。
+  - 跨天曲線只能畫紀錄中前 20 名的時段（紀錄格式第 1 版不變），小的 tag 大多是空白；記錄間隔超過 15 分鐘或換了開機就斷開。
   - 可能來源是位元組比對：常見位元組會誤判（例如 `Thre` 出現在含 "Thread" 字串的檔案，`File` 符合 204 個檔案），同一個 tag
     也可能由多個驅動程式共用。只掃 `System32\drivers` 第一層：Windows 核心本身（`ntoskrnl.exe` 的 `Mm*`、`Cc*` 等）與從 `DriverStore`
     直接載入的驅動程式（例如顯示卡的 `NVRM`）找不到來源，顯示「找不到」並在懸停說明原因。

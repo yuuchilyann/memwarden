@@ -93,7 +93,7 @@ $env:MEMWARDEN_LANG = "ja"; cargo run   # 強制指定語言（zh-TW / en / ja /
 sampler 執行緒（每 2 秒）                       UI 執行緒（eframe）
   system::query()                ─┐              App::ui()
   Collector::list()  → procs      │                drain_samples() → history
-  classify::group(procs) → apps   ├ Snapshot ─mpsc─▶ header / kpi_row / composition_card / history_card
+  classify::group(procs) → apps   ├ Samples ────▶ header / kpi_row / composition_card / history_card
   Tracker::update(procs, apps,    │                top_card / apps_card（篩選、類別、狀態）
                   foreground)     │              update_close()：每次新取樣後
   growth::Tracker::update(apps)   │
@@ -191,7 +191,9 @@ UI 執行緒（eframe）                              tray 執行緒（第一次
 ```
 
 隱藏時 eframe 不呼叫 `ui()`，但每次 `request_repaint`（sampler 每 2 秒一次、tray 執行緒送出事件時）都會呼叫 `App::logic`，
-所以取樣、關閉攔截與圖示事件都在 `logic()` 處理。圖示只在視窗隱藏時出現；`Shell_NotifyIconW` 從 UI 執行緒與 tray 執行緒
+所以取樣、關閉攔截與圖示事件都在 `logic()` 處理。不過 `logic()` 不保證每次都及時被呼叫（2026-12-15 實測曾在隱藏後停住），
+所以 sampler 不再用 mpsc 逐筆送 `Snapshot`：`sampler::Samples` 只保留最新一筆完整快照（約 80 KB，含整份程式清單）
+與每次取樣的圖表點（最多 6 小時、10,800 點），`drain_samples` 一次取走。改之前隱藏時快照在佇列堆積，自身私有記憶體每分鐘多約 2.5 MB。圖示只在視窗隱藏時出現；`Shell_NotifyIconW` 從 UI 執行緒與 tray 執行緒
 都可能呼叫，以 `Mutex<Shared>`（是否顯示、提示文字）序列化。
 
 ```

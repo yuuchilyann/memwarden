@@ -59,7 +59,7 @@ const MB: f64 = 1024.0 * 1024.0;
 const GB: f64 = MB * 1024.0;
 
 pub struct App {
-    rx: Receiver<Snapshot>,
+    samples: sampler::Samples,
     latest: Option<Snapshot>,
     started: Instant,
     history: History,
@@ -444,7 +444,7 @@ impl App {
             gate.close_requested();
         }
         Self {
-            rx: sampler::spawn(cc.egui_ctx.clone(), SAMPLE_INTERVAL, governor.clone(), journal.feed()),
+            samples: sampler::spawn(cc.egui_ctx.clone(), SAMPLE_INTERVAL, governor.clone(), journal.feed()),
             latest: None,
             started: Instant::now(),
             history: History::default(),
@@ -599,12 +599,14 @@ impl App {
 
     /// Returns whether a new snapshot arrived.
     fn drain_samples(&mut self) -> bool {
-        let mut new = false;
-        while let Ok(snap) = self.rx.try_recv() {
-            new = true;
-            let t = snap.taken.duration_since(self.started).as_secs_f64();
-            self.history.push(t, snap.sys.phys_pct(), snap.sys.commit_pct());
-            self.latest = Some(snap);
+        let (points, snap) = self.samples.take();
+        for p in points {
+            let t = p.taken.duration_since(self.started).as_secs_f64();
+            self.history.push(t, p.physical, p.commit);
+        }
+        let new = snap.is_some();
+        if snap.is_some() {
+            self.latest = snap;
         }
         if new && let Some(snap) = &self.latest {
             self.tree.retain(&snap.apps);
